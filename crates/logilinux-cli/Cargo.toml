@@ -1,0 +1,16 @@
+[package]
+name = "logilinux-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for inspecting Logitech HID++ devices, features, and battery"
+
+[[bin]]
+name = "logilinux"
+path = "src/main.rs"
+
+[dependencies]
+logilinux-hidpp = { path = "../logilinux-hidpp" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

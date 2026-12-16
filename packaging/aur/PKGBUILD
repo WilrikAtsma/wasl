@@ -1,0 +1,27 @@
+pkgname=logilinux
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Standalone open-source Linux companion for Logitech mice and keyboards"
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('webkit2gtk-4.1' 'gtk3')
+makedepends=('cargo' 'nodejs' 'npm')
+source=()
+
+build() {
+  cd "$startdir/../.."
+  npm --prefix apps/logilinux-ui ci
+  npm --prefix apps/logilinux-ui run build
+  cargo build --release -p logilinux-daemon -p logilinux-cli
+  cargo build --release --manifest-path apps/logilinux-ui/src-tauri/Cargo.toml
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/logilinuxd "$pkgdir/usr/bin/logilinuxd"
+  install -Dm755 target/release/logilinux "$pkgdir/usr/bin/logilinux"
+  install -Dm755 apps/logilinux-ui/src-tauri/target/release/logilinux-ui "$pkgdir/usr/bin/logilinux-ui"
+  install -Dm644 udev/99-logilinux.rules "$pkgdir/usr/lib/udev/rules.d/99-logilinux.rules"
+  install -Dm644 packaging/systemd/logilinuxd.service "$pkgdir/usr/lib/systemd/user/logilinuxd.service"
+  install -Dm644 apps/logilinux-ui/src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/logilinux.png"
+}

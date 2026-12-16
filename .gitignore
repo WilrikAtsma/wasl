@@ -1,0 +1,7 @@
+target/
+node_modules/
+dist/
+apps/logilinux-ui/src-tauri/gen/schemas/
+*.deb
+*.AppImage
+*.log
