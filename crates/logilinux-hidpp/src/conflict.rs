@@ -34,21 +34,43 @@ pub fn detect_conflicting_daemons() -> Vec<ConflictingProcess> {
             }
         }
 
-        // Python scripts like Solaar often have `comm == "python3"` and `solaar` in cmdline.
-        let cmdline_path = entry.path().join("cmdline");
-        if let Ok(raw) = fs::read(&cmdline_path) {
-            let cmd = String::from_utf8_lossy(&raw);
-            for target in CONFLICTING_NAMES {
-                if cmd.contains(target) {
-                    found.push(ConflictingProcess {
-                        pid,
-                        name: (*target).to_string(),
-                    });
-                    break;
-                }
+        if let Ok(raw) = fs::read(entry.path().join("cmdline")) {
+            if let Some(name) = conflicting_program(&raw) {
+                found.push(ConflictingProcess {
+                    pid,
+                    name: name.to_string(),
+                });
             }
         }
     }
 
     found
+}
+
+/// Solaar is a Python script, so its process is called `python3` and `solaar` is the first argument.
+/// Other arguments do not count: `vim solaar.py` is not a conflict.
+fn conflicting_program(cmdline: &[u8]) -> Option<&'static str> {
+    cmdline
+        .split(|&b| b == 0)
+        .take(2)
+        .filter_map(|arg| arg.rsplit(|&b| b == b'/').next())
+        .find_map(|program| {
+            CONFLICTING_NAMES
+                .iter()
+                .copied()
+                .find(|name| name.as_bytes() == program)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_the_program_and_not_mere_mentions() {
+        assert_eq!(conflicting_program(b"/usr/bin/python3\0/usr/bin/solaar\0-w\0"), Some("solaar"));
+        assert_eq!(conflicting_program(b"/usr/bin/logid\0"), Some("logid"));
+        assert_eq!(conflicting_program(b"vim\0/usr/share/solaar/keys.py\0"), None);
+        assert_eq!(conflicting_program(b"sh\0-c\0grep solaar x\0"), None);
+    }
 }

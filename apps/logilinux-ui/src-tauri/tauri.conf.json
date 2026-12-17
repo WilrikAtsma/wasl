@@ -27,7 +27,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage"],
+    "targets": [
+      "deb",
+      "appimage"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -36,7 +39,23 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0"
+        ],
+        "recommends": [
+          "x11-utils"
+        ],
+        "files": {
+          "/usr/bin/logilinuxd": "../../../target/release/logilinuxd",
+          "/usr/bin/logilinux": "../../../target/release/logilinux",
+          "/usr/lib/systemd/user/logilinuxd.service": "../../../packaging/systemd/logilinuxd.service",
+          "/usr/lib/udev/rules.d/70-logilinux.rules": "../../../udev/70-logilinux.rules",
+          "/usr/share/gnome-shell/extensions/focused-app@logilinux.org/metadata.json": "../../../packaging/gnome-extension/focused-app@logilinux.org/metadata.json",
+          "/usr/share/gnome-shell/extensions/focused-app@logilinux.org/extension.js": "../../../packaging/gnome-extension/focused-app@logilinux.org/extension.js"
+        },
+        "postInstallScript": "../../../packaging/deb/postinst.sh",
+        "preRemoveScript": "../../../packaging/deb/prerm.sh"
       }
     }
   }

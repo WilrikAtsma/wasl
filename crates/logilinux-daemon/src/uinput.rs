@@ -114,10 +114,19 @@ impl VirtualInput {
             RemapAction::KeyCombo { keys } => {
                 let _ = self.send_combo(keys);
             }
-            RemapAction::Command { cmd } => {
-                let _ = std::process::Command::new("sh").arg("-c").arg(cmd).spawn();
-            }
+            RemapAction::Command { cmd } => run_command(cmd),
         }
+    }
+}
+
+/// Start a shell command without waiting for it.
+pub fn run_command(cmd: &str) {
+    match std::process::Command::new("sh").arg("-c").arg(cmd).spawn() {
+        Ok(mut child) => {
+            // Collect the exit status, otherwise every command leaves a zombie process
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("cannot run `{cmd}`: {e}"),
     }
 }
 

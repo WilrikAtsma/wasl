@@ -1,0 +1,10 @@
+# Access for the logged-in user, without root.
+# The number must stay below 73: 73-seat-late.rules grants access to everything tagged "uaccess"
+# by then. A later file only takes effect after logging in again.
+
+# Logitech HID++ devices (USB, Bolt, Unifying, Bluetooth)
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", KERNELS=="*:046D:*", MODE="0660", TAG+="uaccess"
+
+# Virtual keyboard for remapped buttons and keys
+SUBSYSTEM=="misc", KERNEL=="uinput", MODE="0660", TAG+="uaccess", OPTIONS+="static_node=uinput"

@@ -1,8 +1,12 @@
+pub mod backup;
 pub mod client;
 pub mod conflict;
+pub mod devices;
 pub mod error;
 pub mod features;
 pub mod hidraw;
+pub mod history;
+mod lock;
 pub mod profiles;
 pub mod report;
 pub mod settings;

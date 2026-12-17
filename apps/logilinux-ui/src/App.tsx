@@ -1,12 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
-  BatteryCharging,
-  BatteryFull,
-  BatteryLow,
-  BatteryMedium,
-  BatteryWarning,
   Bluetooth,
   Check,
   ChevronDown,
@@ -14,16 +10,15 @@ import {
   Keyboard,
   Moon,
   Mouse,
-  Plus,
   RefreshCw,
   RotateCcw,
   Sun,
-  Trash2,
   Usb,
   X,
   Zap,
 } from "lucide-react";
 import type {
+  ControlInfo,
   DashboardPayload,
   DeviceProfile,
   DeviceSettingsSnapshot,
@@ -32,106 +27,16 @@ import type {
   RemapAction,
 } from "./types";
 import { DeviceIllustration } from "./components/DeviceIllustration";
+import { BatteryStatus, batteryText, isBatteryCritical } from "./components/Battery";
+import { BatteryHistory } from "./components/BatteryHistory";
+import { deviceMapFor } from "./components/DeviceMap";
+import { LightCheck, type Measured } from "./components/LightCheck";
+import { KeyCap } from "./components/KeySymbol";
+import { PerAppRules } from "./components/PerAppRules";
+import { SettingsPanel, TryThis } from "./components/SettingsPanel";
+import { controlName, GESTURE_BUTTON_CID, isRemappable } from "./controls";
+import { AI_ASSISTANTS, AI_KEY_CIDS, openUrl } from "./aiAssistants";
 import { TRANSLATIONS, type Lang } from "./i18n";
-
-function getBatteryAccent(percent: number, level: string) {
-  if ((percent >= 0 && percent <= 15) || level.toLowerCase() === "critical") {
-    return {
-      text: "text-[#FF3B30] dark:text-[#FF453A]",
-      bar: "bg-[#FF3B30] dark:bg-[#FF453A]",
-      critical: true,
-    };
-  }
-  if ((percent >= 0 && percent <= 35) || level.toLowerCase() === "low") {
-    return {
-      text: "text-[#FF9500] dark:text-[#FF9F0A]",
-      bar: "bg-[#FF9500] dark:bg-[#FF9F0A]",
-      critical: false,
-    };
-  }
-  return {
-    text: "text-[#34C759] dark:text-[#30D158]",
-    bar: "bg-[#34C759] dark:bg-[#30D158]",
-    critical: false,
-  };
-}
-
-function BatteryGlyph({ percent, charging }: { percent: number; charging: string }) {
-  const isCharging =
-    charging.toLowerCase().includes("charging") &&
-    !charging.toLowerCase().includes("discharging");
-  if (isCharging) return <BatteryCharging className="w-4 h-4 text-[#34C759] dark:text-[#30D158]" />;
-  if (percent >= 0 && percent <= 15) return <BatteryWarning className="w-4 h-4 text-[#FF3B30] dark:text-[#FF453A]" />;
-  if (percent >= 0 && percent <= 40) return <BatteryLow className="w-4 h-4 text-[#FF9500] dark:text-[#FF9F0A]" />;
-  if (percent >= 0 && percent <= 75) return <BatteryMedium className="w-4 h-4 text-[#007AFF] dark:text-[#0A84FF]" />;
-  return <BatteryFull className="w-4 h-4 text-[#34C759] dark:text-[#30D158]" />;
-}
-
-function AppleToggle({
-  checked,
-  onChange,
-  disabled,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`w-10 h-6 rounded-full p-0.5 transition-colors cursor-pointer disabled:opacity-50 flex items-center ${
-        checked ? "bg-[#34C759] justify-end" : "bg-black/[0.15] dark:bg-white/[0.18] justify-start"
-      }`}
-    >
-      <span className="w-5 h-5 rounded-full bg-white shadow-sm transition-transform" />
-    </button>
-  );
-}
-
-function getControlName(cid: number, index: number, fallbackPrefix: string): string {
-  const known: Record<number, string> = {
-    // MX Master 3 mouse buttons
-    80: "Left Button",
-    81: "Right Button",
-    82: "Middle Button",
-    83: "Back Button",
-    86: "Forward Button",
-    195: "Gesture Button",
-    196: "Wheel Mode Shift",
-    215: "SmartShift Virtual",
-    253: "Thumb Wheel",
-    // Signature Slim Solar+ K980 F-row & special keys
-    111: "Screen Lock",
-    199: "Brightness Down (F1)",
-    200: "Brightness Up (F2)",
-    224: "Task View / App Switch (F3)",
-    228: "Previous Track",
-    229: "Play / Pause",
-    230: "Next Track",
-    231: "Mute Audio",
-    232: "Volume Down",
-    233: "Volume Up",
-    259: "Emoji Picker",
-    264: "Mute Microphone",
-    265: "Dictation",
-    266: "Video On / Off",
-    278: "Calculator",
-    280: "Search",
-    281: "Home",
-    282: "Page Up",
-    283: "Print Screen / Snip",
-    284: "Context Menu",
-    419: "Action Key",
-    428: "AI Launch Key",
-    429: "Show Desktop",
-    430: "Settings",
-  };
-  return known[cid] ?? `${fallbackPrefix} #${index + 1}`;
-}
 
 interface FormattedError {
   code: string;
@@ -141,6 +46,9 @@ interface FormattedError {
 
 function formatUserError(raw: string): FormattedError {
   const lower = raw.toLowerCase();
+  if (lower.includes("profile file") || lower.includes("backup")) {
+    return { code: "ERR-FILE", message: raw.replace(/^org\.freedesktop\.DBus\.Error\.\w+: /, ""), raw };
+  }
   if (lower.includes("permission denied")) {
     return {
       code: "ERR-IO-PERM",
@@ -170,6 +78,21 @@ function formatUserError(raw: string): FormattedError {
   };
 }
 
+interface ActionOption {
+  label: string;
+  value: string;
+  action: RemapAction;
+  group: string;
+}
+
+function sameAction(a: RemapAction, b: RemapAction): boolean {
+  if (a.type === "command" && b.type === "command") return a.cmd === b.cmd;
+  if (a.type === "key_combo" && b.type === "key_combo") {
+    return a.keys.join("+").toLowerCase() === b.keys.join("+").toLowerCase();
+  }
+  return a.type === b.type && a.type === "default";
+}
+
 function ActionMenu({
   value,
   options,
@@ -177,7 +100,7 @@ function ActionMenu({
   onSelect,
 }: {
   value: string;
-  options: { label: string; value: string }[];
+  options: ActionOption[];
   disabled?: boolean;
   onSelect: (val: string) => void;
 }) {
@@ -200,11 +123,16 @@ function ActionMenu({
         <>
           <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
           <div className="absolute end-0 mt-1.5 w-56 max-h-64 overflow-y-auto z-40 rounded-xl bg-white dark:bg-[#2C2C2E] border border-black/[0.1] dark:border-white/[0.14] shadow-xl py-1">
-            {options.map((opt) => {
+            {options.map((opt, i) => {
               const active = opt.value === value;
               return (
+                <Fragment key={opt.value}>
+                {opt.group !== options[i - 1]?.group && (
+                  <div className="px-3 pt-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wide text-[#86868B]">
+                    {opt.group}
+                  </div>
+                )}
                 <button
-                  key={opt.value}
                   type="button"
                   onClick={() => {
                     setOpen(false);
@@ -219,6 +147,7 @@ function ActionMenu({
                   <span className="truncate">{opt.label}</span>
                   {active && <Check className="w-3.5 h-3.5 shrink-0" />}
                 </button>
+                </Fragment>
               );
             })}
           </div>
@@ -241,7 +170,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<FormattedError | null>(null);
   const [copiedError, setCopiedError] = useState(false);
-  const [tab, setTab] = useState<"settings" | "buttons" | "diagnostics">("settings");
+  const [tab, setTab] = useState<"settings" | "buttons" | "battery" | "diagnostics">("settings");
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem("logilinux.theme");
     return saved ? saved === "dark" : true;
@@ -251,9 +180,12 @@ export default function App() {
     return saved === "ar" ? "ar" : "en";
   });
   const [undoFn, setUndoFn] = useState<(() => Promise<void>) | null>(null);
-  const [newAppMatch, setNewAppMatch] = useState("");
   const [customCmdCid, setCustomCmdCid] = useState<number | null>(null);
   const [customCmdText, setCustomCmdText] = useState("");
+  const [confirmRestore, setConfirmRestore] = useState(false);
+  const [lightById, setLightById] = useState<Record<string, Measured>>({});
+  const [activeCid, setActiveCid] = useState<number | null>(null);
+  const [scrollTarget, setScrollTarget] = useState<string | null>(null);
 
   const t = TRANSLATIONS[lang];
 
@@ -282,6 +214,12 @@ export default function App() {
       const cmd = mode === "manual" ? "refresh_dashboard" : "get_dashboard_state";
       const payload = await invoke<DashboardPayload>(cmd);
       setData(payload);
+      const received = Date.now();
+      setLightById(
+        Object.fromEntries(
+          payload.light.map((l) => [l.device_id, { lux: l.lux, at: received - l.seconds_ago * 1000 }])
+        )
+      );
       setSelectedId((prev) => {
         if (prev && payload.devices.some((d) => d.id === prev)) return prev;
         return payload.devices[0]?.id ?? null;
@@ -301,7 +239,12 @@ export default function App() {
     const timer = window.setInterval(() => {
       void load("auto");
     }, 15000);
-    return () => window.clearInterval(timer);
+    // The daemon says so when a device or its battery changes; the timer is for running without it
+    const listening = listen("devices-changed", () => void load("auto"));
+    return () => {
+      window.clearInterval(timer);
+      void listening.then((stop) => stop());
+    };
   }, [load]);
 
   const selectedDevice: DeviceView | null = useMemo(() => {
@@ -311,18 +254,6 @@ export default function App() {
 
   const settings = selectedDevice ? (settingsById[selectedDevice.id] ?? null) : null;
   const profile = selectedDevice ? (profileByName[selectedDevice.name] ?? null) : null;
-
-  const setSettings = useCallback(
-    (updater: (prev: DeviceSettingsSnapshot | null) => DeviceSettingsSnapshot | null) => {
-      if (!selectedDevice) return;
-      setSettingsById((prevMap) => {
-        const next = updater(prevMap[selectedDevice.id] ?? null);
-        if (!next) return prevMap;
-        return { ...prevMap, [selectedDevice.id]: next };
-      });
-    },
-    [selectedDevice]
-  );
 
   const loadDeviceDetails = useCallback(async (dev: DeviceView | null) => {
     if (!dev) return;
@@ -340,7 +271,6 @@ export default function App() {
             smart_shift: s.smart_shift ?? old?.smart_shift ?? null,
             hires_wheel: s.hires_wheel ?? old?.hires_wheel ?? null,
             thumb_wheel: s.thumb_wheel ?? old?.thumb_wheel ?? null,
-            solar: s.solar ?? old?.solar ?? null,
             fn_inverted: s.fn_inverted !== null ? s.fn_inverted : (old?.fn_inverted ?? null),
             host_info: s.host_info ?? old?.host_info ?? null,
             os_platform: s.os_platform !== null ? s.os_platform : (old?.os_platform ?? null),
@@ -349,19 +279,29 @@ export default function App() {
         };
       });
       setProfileByName((prev) => ({ ...prev, [dev.name]: p }));
-    } catch {
-      // keep cached state if transient
+    } catch (err) {
+      // Keep showing the last known state if the device is just asleep
+      const shown = formatUserError(err instanceof Error ? err.message : String(err));
+      if (shown.code === "ERR-FILE") setError(shown);
     }
   }, []);
 
   useEffect(() => {
+    if (!confirmRestore) return;
+    const timer = window.setTimeout(() => setConfirmRestore(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmRestore]);
+
+  useEffect(() => {
     setUndoFn(null);
+    setConfirmRestore(false);
+    setActiveCid(null);
     setControls([]);
     void loadDeviceDetails(selectedDevice);
   }, [selectedDevice?.id, loadDeviceDetails]);
 
   useEffect(() => {
-    if (tab !== "buttons" || !selectedDevice) return;
+    if (!selectedDevice) return;
     let cancelled = false;
     setControlsLoading(true);
     invoke<DeviceSettingsSnapshot["controls"]>("get_device_controls", {
@@ -379,7 +319,15 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [tab, selectedDevice?.id]);
+  }, [selectedDevice?.id]);
+
+  useEffect(() => {
+    if (tab !== "buttons" || controlsLoading || !scrollTarget) return;
+    const cid = Number(scrollTarget.replace("control-", ""));
+    if (cid) setActiveCid(cid);
+    document.getElementById(scrollTarget)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setScrollTarget(null);
+  }, [tab, controlsLoading, scrollTarget]);
 
   const runWrite = async (action: () => Promise<void>, undo?: () => Promise<void>) => {
     try {
@@ -401,18 +349,37 @@ export default function App() {
     [selectedDevice]
   );
 
-  const batAccent = selectedDevice
-    ? getBatteryAccent(selectedDevice.battery_percent, selectedDevice.battery_level)
-    : getBatteryAccent(100, "");
-
-  const translateCharging = (raw: string) => t.chargingStates[raw] ?? raw;
-  const translateLevel = (raw: string) => t.batteryLevels[raw] ?? raw;
   const translateBus = (raw: string) => t.busNames[raw] ?? raw;
   const translateKind = (raw: string) => t.deviceKinds[raw] ?? raw;
 
-  const PRESET_ACTIONS: { label: string; value: string; action: RemapAction }[] = [
+  // The gesture button is divertable too, but has its own section below. An AI key comes first.
+  const isAiKey = (c: ControlInfo) => AI_KEY_CIDS.includes(c.cid);
+  const remappable = controls
+    .filter((c) => isRemappable(c) && c.cid !== GESTURE_BUTTON_CID)
+    .sort((a, b) => Number(isAiKey(b)) - Number(isAiKey(a)));
+
+  const DeviceMap = selectedDevice ? deviceMapFor(selectedDevice.name) : null;
+  const remappedCids = new Set(
+    Object.entries(profile?.default_settings.remaps ?? {})
+      .filter(([, action]) => action.type !== "default")
+      .map(([cid]) => Number(cid))
+  );
+  if (Object.values(profile?.default_settings.gestures ?? {}).some(Boolean)) {
+    remappedCids.add(GESTURE_BUTTON_CID);
+  }
+  const showControl = (cid: number) => {
+    setActiveCid(cid);
+    document.getElementById(`control-${cid}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const AI_ACTIONS: ActionOption[] = AI_ASSISTANTS.map((ai) => ({
+    label: `${t.actionOpen} ${ai.name}`,
+    value: ai.id,
+    action: openUrl(ai.url),
+    group: t.aiGroup,
+  }));
+  const BASIC_ACTIONS: ActionOption[] = [
     { label: t.actionDefault, value: "default", action: { type: "default" } },
-    { label: t.actionOpenGemini, value: "gemini", action: { type: "command", cmd: "xdg-open https://gemini.google.com" } },
     { label: t.actionCopy, value: "copy", action: { type: "key_combo", keys: ["Ctrl", "C"] } },
     { label: t.actionPaste, value: "paste", action: { type: "key_combo", keys: ["Ctrl", "V"] } },
     { label: t.actionUndo, value: "undo", action: { type: "key_combo", keys: ["Ctrl", "Z"] } },
@@ -428,34 +395,24 @@ export default function App() {
     { label: t.actionShowDesktop, value: "desktop", action: { type: "key_combo", keys: ["Super", "D"] } },
     { label: t.actionWorkspaceLeft, value: "wsleft", action: { type: "key_combo", keys: ["Ctrl", "Alt", "Left"] } },
     { label: t.actionWorkspaceRight, value: "wsright", action: { type: "key_combo", keys: ["Ctrl", "Alt", "Right"] } },
-    { label: t.actionCustomCmd, value: "custom", action: { type: "command", cmd: "" } },
-  ];
+  ].map((a) => ({ ...a, group: t.otherActionsGroup }) as ActionOption);
+  const CUSTOM_ACTION: ActionOption = {
+    label: t.actionCustomCmd,
+    value: "custom",
+    action: { type: "command", cmd: "" },
+    group: t.otherActionsGroup,
+  };
+  const PRESET_ACTIONS = [...BASIC_ACTIONS, ...AI_ACTIONS];
+
+  const optionsFor = (control: ControlInfo): ActionOption[] =>
+    isAiKey(control)
+      ? [...AI_ACTIONS, ...BASIC_ACTIONS, CUSTOM_ACTION]
+      : [...BASIC_ACTIONS, CUSTOM_ACTION, ...AI_ACTIONS];
 
   const actionKey = (a?: RemapAction): string => {
-    if (!a || a.type === "default") return "default";
-    if (a.type === "command") {
-      if (a.cmd === "xdg-open https://gemini.google.com") return "gemini";
-      return "custom";
-    }
-    if (a.type === "key_combo") {
-      const k = a.keys.join("+").toLowerCase();
-      if (k === "ctrl+c") return "copy";
-      if (k === "ctrl+v") return "paste";
-      if (k === "ctrl+z") return "undo";
-      if (k === "back") return "back";
-      if (k === "forward") return "forward";
-      if (k === "playpause") return "playpause";
-      if (k === "next") return "next";
-      if (k === "prev") return "prev";
-      if (k === "volumeup") return "volup";
-      if (k === "volumedown") return "voldown";
-      if (k === "mute") return "mute";
-      if (k === "super+l") return "lock";
-      if (k === "super+d") return "desktop";
-      if (k === "ctrl+alt+left") return "wsleft";
-      if (k === "ctrl+alt+right") return "wsright";
-    }
-    return "default";
+    if (!a) return "default";
+    const preset = PRESET_ACTIONS.find((p) => sameAction(p.action, a));
+    return preset?.value ?? (a.type === "command" ? "custom" : "default");
   };
 
   return (
@@ -530,11 +487,7 @@ export default function App() {
                                 active ? "text-white/80" : "text-[#86868B]"
                               }`}
                             >
-                              {dev.has_battery
-                                ? dev.battery_percent >= 0
-                                  ? `${dev.battery_percent}% • ${translateBus(dev.bus)}`
-                                  : `${translateLevel(dev.battery_level)} • ${translateBus(dev.bus)}`
-                                : translateBus(dev.bus)}
+                              {dev.has_battery ? batteryText(dev, t) : translateBus(dev.bus)}
                             </div>
                           </div>
                         </div>
@@ -574,6 +527,15 @@ export default function App() {
                 <AlertTriangle className="w-4 h-4 shrink-0 text-[#FF9500]" />
                 <span>
                   <strong>{data.conflicts.map((c) => c.name).join(", ")}</strong> {t.conflictSuffix}
+                </span>
+              </div>
+            )}
+
+            {data && data.inaccessible.length > 0 && (
+              <div className="px-4 py-3 rounded-xl bg-[#FF9500]/10 border border-[#FF9500]/25 flex items-center gap-3 text-[12.5px] text-[#9A5B00] dark:text-[#FFD60A]">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-[#FF9500]" />
+                <span>
+                  <strong>{data.inaccessible.join(", ")}</strong> {t.noAccess}
                 </span>
               </div>
             )}
@@ -654,6 +616,18 @@ export default function App() {
                     >
                       {t.buttonsTab}
                     </button>
+                    {selectedDevice.has_battery && (
+                    <button
+                      onClick={() => setTab("battery")}
+                      className={`px-3.5 py-1 rounded-[7px] text-[12.5px] font-medium transition cursor-pointer ${
+                        tab === "battery"
+                          ? "bg-white dark:bg-[#3A3A3C] text-[#1D1D1F] dark:text-white shadow-sm"
+                          : "text-[#6E6E73] dark:text-[#98989D]"
+                      }`}
+                    >
+                      {t.historyTab}
+                    </button>
+                    )}
                     <button
                       onClick={() => setTab("diagnostics")}
                       className={`px-3.5 py-1 rounded-[7px] text-[12.5px] font-medium transition cursor-pointer ${
@@ -701,21 +675,26 @@ export default function App() {
                       type="button"
                       disabled={saving}
                       onClick={() => {
-                        void invoke("restore_device_backup", {
-                          deviceId: selectedDevice.id,
-                          deviceName: selectedDevice.name,
-                        })
-                          .then(async () => {
-                            await loadDeviceDetails(selectedDevice);
-                            showToast(t.restoredToast);
-                          })
+                        if (!confirmRestore) {
+                          setConfirmRestore(true);
+                          return;
+                        }
+                        setConfirmRestore(false);
+                        setSaving(true);
+                        setUndoFn(null);
+                        void invoke("restore_device_backup", { deviceId: selectedDevice.id })
+                          .then(() => showToast(t.restoredToast))
                           .catch((err) =>
                             setError(formatUserError(err instanceof Error ? err.message : String(err)))
-                          );
+                          )
+                          .finally(() => {
+                            setSaving(false);
+                            void loadDeviceDetails(selectedDevice);
+                          });
                       }}
                       className="text-[11.5px] font-medium px-2.5 py-1 rounded-lg text-[#FF3B30] dark:text-[#FF453A] bg-[#FF3B30]/10 hover:bg-[#FF3B30]/15 transition cursor-pointer disabled:opacity-50"
                     >
-                      {t.restoreBtn}
+                      {confirmRestore ? t.restoreConfirm : t.restoreBtn}
                     </button>
                   </div>
                 </div>
@@ -730,7 +709,7 @@ export default function App() {
                             kind={selectedDevice.kind}
                             name={selectedDevice.name}
                             hasSolar={hasSolar}
-                            isCritical={batAccent.critical}
+                            isCritical={selectedDevice.has_battery && isBatteryCritical(selectedDevice)}
                           />
                         </div>
 
@@ -755,7 +734,6 @@ export default function App() {
                                   <span>•</span>
                                   <span className="inline-flex items-center gap-1 text-[#FF9500] dark:text-[#FF9F0A] font-medium">
                                     <Zap className="w-3.5 h-3.5" /> {t.solar}
-                                    {settings?.solar ? ` (${t.solarLight}: ${settings.solar.light_level})` : ""}
                                   </span>
                                 </>
                               )}
@@ -763,362 +741,41 @@ export default function App() {
                           </div>
 
                           {selectedDevice.has_battery && (
-                            <div className="pt-1 space-y-2">
-                              <div className="flex items-center justify-between text-[13px]">
-                                <span className="inline-flex items-center gap-1.5 font-medium">
-                                  <BatteryGlyph
-                                    percent={selectedDevice.battery_percent}
-                                    charging={selectedDevice.charging_status}
-                                  />
-                                  {t.battery}
-                                  {selectedDevice.battery_level
-                                    ? ` — ${translateLevel(selectedDevice.battery_level)}`
-                                    : ""}
-                                </span>
-                                <span className={`font-semibold ${batAccent.text}`}>
-                                  {selectedDevice.battery_percent >= 0
-                                    ? `${selectedDevice.battery_percent}%`
-                                    : translateLevel(selectedDevice.battery_level)}
-                                </span>
-                              </div>
-                              <div className="h-2 w-full rounded-full bg-black/[0.06] dark:bg-white/[0.1] overflow-hidden flex justify-start">
-                                <div
-                                  className={`h-full rounded-full ${batAccent.bar} transition-all duration-500`}
-                                  style={{
-                                    width: `${Math.max(
-                                      4,
-                                      Math.min(
-                                        100,
-                                        selectedDevice.battery_percent >= 0
-                                          ? selectedDevice.battery_percent
-                                          : 50
-                                      )
-                                    )}%`,
-                                  }}
-                                />
-                              </div>
-                              <div className="text-[11.5px] text-[#86868B]">
-                                {t.status}: {translateCharging(selectedDevice.charging_status)}
-                              </div>
-                            </div>
+                            <BatteryStatus device={selectedDevice} solar={hasSolar} t={t} />
+                          )}
+                          {hasSolar && data?.daemon_connected && (
+                            <LightCheck
+                              key={selectedDevice.id}
+                              light={lightById[selectedDevice.id] ?? null}
+                              batteryLow={isBatteryCritical(selectedDevice)}
+                              t={t}
+                              reload={() => void load("auto")}
+                            />
                           )}
                         </div>
                       </div>
                     </section>
 
-                    {/* Pointer & Scroll Settings (Mouse) */}
-                    {(settings?.dpi || settings?.smart_shift || settings?.hires_wheel || settings?.thumb_wheel) && (
-                      <section className="space-y-2">
-                        <h2 className="px-1 text-[12px] font-semibold uppercase tracking-wide text-[#86868B]">
-                          {t.pointerSection}
-                        </h2>
-                        <div className="rounded-2xl bg-white dark:bg-[#242426] border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07]">
-                          {settings.dpi && (
-                            <div className="px-4 py-3.5 space-y-2">
-                              <div className="flex items-center justify-between">
-                                <div>
-                                  <div className="text-[13.5px] font-medium">{t.dpiTitle}</div>
-                                  <div className="text-[12px] text-[#86868B]">{t.dpiSubtitle}</div>
-                                </div>
-                                <span className="text-[13px] font-semibold text-[#007AFF] dark:text-[#0A84FF]" dir="ltr">
-                                  {settings.dpi.current} DPI
-                                </span>
-                              </div>
-                              <input
-                                type="range"
-                                min={settings.dpi.min}
-                                max={settings.dpi.max}
-                                step={settings.dpi.step}
-                                value={settings.dpi.current}
-                                onChange={(e) => {
-                                  const next = Number(e.target.value);
-                                  const prev = settings.dpi!.current;
-                                  setSettings((s) =>
-                                    s && s.dpi ? { ...s, dpi: { ...s.dpi, current: next } } : s
-                                  );
-                                  void runWrite(
-                                    () =>
-                                      invoke("set_dpi", {
-                                        deviceId: selectedDevice.id,
-                                        dpi: next,
-                                      }),
-                                    () =>
-                                      invoke("set_dpi", {
-                                        deviceId: selectedDevice.id,
-                                        dpi: prev,
-                                      })
-                                  );
-                                }}
-                                className="w-full accent-[#007AFF] cursor-pointer"
-                              />
-                            </div>
-                          )}
-
-                          {settings.smart_shift && (
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                              <div>
-                                <div className="text-[13.5px] font-medium">{t.smartShiftTitle}</div>
-                                <div className="text-[12px] text-[#86868B]">{t.smartShiftSubtitle}</div>
-                              </div>
-                              <div className="inline-flex p-0.5 rounded-lg bg-black/[0.06] dark:bg-white/[0.08]">
-                                <button
-                                  onClick={() => {
-                                    const prev = settings.smart_shift!;
-                                    void runWrite(
-                                      () =>
-                                        invoke("set_smart_shift", {
-                                          deviceId: selectedDevice.id,
-                                          ratchet: true,
-                                          threshold: prev.auto_disengage,
-                                        }),
-                                      () =>
-                                        invoke("set_smart_shift", {
-                                          deviceId: selectedDevice.id,
-                                          ratchet: prev.ratchet_mode,
-                                          threshold: prev.auto_disengage,
-                                        })
-                                    );
-                                  }}
-                                  className={`px-3 py-1 rounded-md text-[12px] font-medium cursor-pointer ${
-                                    settings.smart_shift.ratchet_mode
-                                      ? "bg-white dark:bg-[#3A3A3C] shadow-sm"
-                                      : "text-[#86868B]"
-                                  }`}
-                                >
-                                  {t.ratchet}
-                                </button>
-                                <button
-                                  onClick={() => {
-                                    const prev = settings.smart_shift!;
-                                    void runWrite(
-                                      () =>
-                                        invoke("set_smart_shift", {
-                                          deviceId: selectedDevice.id,
-                                          ratchet: false,
-                                          threshold: prev.auto_disengage,
-                                        }),
-                                      () =>
-                                        invoke("set_smart_shift", {
-                                          deviceId: selectedDevice.id,
-                                          ratchet: prev.ratchet_mode,
-                                          threshold: prev.auto_disengage,
-                                        })
-                                    );
-                                  }}
-                                  className={`px-3 py-1 rounded-md text-[12px] font-medium cursor-pointer ${
-                                    !settings.smart_shift.ratchet_mode
-                                      ? "bg-white dark:bg-[#3A3A3C] shadow-sm"
-                                      : "text-[#86868B]"
-                                  }`}
-                                >
-                                  {t.freeSpin}
-                                </button>
-                              </div>
-                            </div>
-                          )}
-
-                          {settings.hires_wheel && (
-                            <>
-                              <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                                <div>
-                                  <div className="text-[13.5px] font-medium">{t.hiresTitle}</div>
-                                  <div className="text-[12px] text-[#86868B]">{t.hiresSubtitle}</div>
-                                </div>
-                                <AppleToggle
-                                  checked={settings.hires_wheel.hires}
-                                  disabled={saving}
-                                  onChange={(next) => {
-                                    const prev = settings.hires_wheel!;
-                                    void runWrite(
-                                      () =>
-                                        invoke("set_hires_wheel", {
-                                          deviceId: selectedDevice.id,
-                                          hires: next,
-                                          invert: prev.invert,
-                                        }),
-                                      () =>
-                                        invoke("set_hires_wheel", {
-                                          deviceId: selectedDevice.id,
-                                          hires: prev.hires,
-                                          invert: prev.invert,
-                                        })
-                                    );
-                                  }}
-                                />
-                              </div>
-                              <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                                <div>
-                                  <div className="text-[13.5px] font-medium">{t.invertScrollTitle}</div>
-                                  <div className="text-[12px] text-[#86868B]">{t.invertScrollSubtitle}</div>
-                                </div>
-                                <AppleToggle
-                                  checked={settings.hires_wheel.invert}
-                                  disabled={saving}
-                                  onChange={(next) => {
-                                    const prev = settings.hires_wheel!;
-                                    void runWrite(
-                                      () =>
-                                        invoke("set_hires_wheel", {
-                                          deviceId: selectedDevice.id,
-                                          hires: prev.hires,
-                                          invert: next,
-                                        }),
-                                      () =>
-                                        invoke("set_hires_wheel", {
-                                          deviceId: selectedDevice.id,
-                                          hires: prev.hires,
-                                          invert: prev.invert,
-                                        })
-                                    );
-                                  }}
-                                />
-                              </div>
-                            </>
-                          )}
-
-                          {settings.thumb_wheel && (
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                              <div>
-                                <div className="text-[13.5px] font-medium">{t.thumbWheelTitle}</div>
-                                <div className="text-[12px] text-[#86868B]">{t.thumbWheelSubtitle}</div>
-                              </div>
-                              <AppleToggle
-                                checked={settings.thumb_wheel.invert}
-                                disabled={saving}
-                                onChange={(next) => {
-                                  const prev = settings.thumb_wheel!;
-                                  void runWrite(
-                                    () =>
-                                      invoke("set_thumb_wheel", {
-                                        deviceId: selectedDevice.id,
-                                        divert: prev.divert,
-                                        invert: next,
-                                      }),
-                                    () =>
-                                      invoke("set_thumb_wheel", {
-                                        deviceId: selectedDevice.id,
-                                        divert: prev.divert,
-                                        invert: prev.invert,
-                                      })
-                                  );
-                                }}
-                              />
-                            </div>
-                          )}
-                        </div>
-                      </section>
-                    )}
-
-                    {/* Keyboard & Connectivity Settings */}
-                    {(settings?.fn_inverted !== null ||
-                      settings?.os_platform !== null ||
-                      settings?.host_info) && (
-                      <section className="space-y-2">
-                        <h2 className="px-1 text-[12px] font-semibold uppercase tracking-wide text-[#86868B]">
-                          {t.keyboardSection}
-                        </h2>
-                        <div className="rounded-2xl bg-white dark:bg-[#242426] border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07]">
-                          {settings?.fn_inverted !== null && settings?.fn_inverted !== undefined && (
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                              <div>
-                                <div className="text-[13.5px] font-medium">{t.fnInvTitle}</div>
-                                <div className="text-[12px] text-[#86868B]">{t.fnInvSubtitle}</div>
-                              </div>
-                              <AppleToggle
-                                checked={settings.fn_inverted}
-                                disabled={saving}
-                                onChange={(next) => {
-                                  const prev = settings.fn_inverted!;
-                                  void runWrite(
-                                    () =>
-                                      invoke("set_fn_inversion", {
-                                        deviceId: selectedDevice.id,
-                                        inverted: next,
-                                      }),
-                                    () =>
-                                      invoke("set_fn_inversion", {
-                                        deviceId: selectedDevice.id,
-                                        inverted: prev,
-                                      })
-                                  );
-                                }}
-                              />
-                            </div>
-                          )}
-
-                          {settings?.os_platform !== null && settings?.os_platform !== undefined && (
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                              <div>
-                                <div className="text-[13.5px] font-medium">{t.osLayoutTitle}</div>
-                                <div className="text-[12px] text-[#86868B]">{t.osLayoutSubtitle}</div>
-                              </div>
-                              <div className="inline-flex p-0.5 rounded-lg bg-black/[0.06] dark:bg-white/[0.08]">
-                                {[
-                                  { idx: 0, label: "Linux / Win" },
-                                  { idx: 1, label: "macOS" },
-                                ].map((os) => (
-                                  <button
-                                    key={os.idx}
-                                    onClick={() => {
-                                      const prev = settings.os_platform!;
-                                      void runWrite(
-                                        () =>
-                                          invoke("set_os_platform", {
-                                            deviceId: selectedDevice.id,
-                                            platformIdx: os.idx,
-                                          }),
-                                        () =>
-                                          invoke("set_os_platform", {
-                                            deviceId: selectedDevice.id,
-                                            platformIdx: prev,
-                                          })
-                                      );
-                                    }}
-                                    className={`px-3 py-1 rounded-md text-[12px] font-medium cursor-pointer ${
-                                      settings.os_platform === os.idx
-                                        ? "bg-white dark:bg-[#3A3A3C] shadow-sm"
-                                        : "text-[#86868B]"
-                                    }`}
-                                  >
-                                    {os.label}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {settings?.host_info && (
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                              <div>
-                                <div className="text-[13.5px] font-medium">{t.easySwitchTitle}</div>
-                                <div className="text-[12px] text-[#86868B]">{t.easySwitchSubtitle}</div>
-                              </div>
-                              <div className="inline-flex p-0.5 rounded-lg bg-black/[0.06] dark:bg-white/[0.08]">
-                                {Array.from({ length: settings.host_info.num_hosts }).map((_, idx) => (
-                                  <button
-                                    key={idx}
-                                    onClick={() =>
-                                      void runWrite(() =>
-                                        invoke("set_current_host", {
-                                          deviceId: selectedDevice.id,
-                                          hostIdx: idx,
-                                        })
-                                      )
-                                    }
-                                    className={`px-3 py-1 rounded-md text-[12px] font-medium cursor-pointer ${
-                                      settings.host_info?.current_host === idx
-                                        ? "bg-[#007AFF] text-white shadow-sm"
-                                        : "text-[#86868B]"
-                                    }`}
-                                  >
-                                    {t.channel} {idx + 1}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      </section>
+                    {settings && (
+                      <>
+                        <TryThis
+                          settings={settings}
+                          cids={new Set(controls.filter(isRemappable).map((c) => c.cid))}
+                          t={t}
+                          onOpen={(elementId) => {
+                            setScrollTarget(elementId);
+                            setTab("buttons");
+                          }}
+                        />
+                        <SettingsPanel
+                          key={selectedDevice.id}
+                          deviceId={selectedDevice.id}
+                          settings={settings}
+                          saving={saving}
+                          t={t}
+                          write={(action, undo) => void runWrite(action, undo)}
+                        />
+                      </>
                     )}
                   </div>
                 )}
@@ -1131,8 +788,20 @@ export default function App() {
                         <h2 className="px-1 text-[12px] font-semibold uppercase tracking-wide text-[#86868B]">
                           {t.buttonsTitle}
                         </h2>
-                        <p className="px-1 text-[12px] text-[#86868B]">{t.buttonsSubtitle}</p>
+                        <p className="px-1 text-[12px] text-[#86868B]">
+                          {DeviceMap ? t.buttonsMapHint : t.buttonsSubtitle}
+                        </p>
                       </div>
+                      {DeviceMap && remappable.length > 0 && (
+                        <div dir="ltr" className="sticky top-0 z-20 py-2 bg-[#F5F5F7] dark:bg-[#161618]">
+                          <DeviceMap
+                            cids={new Set(controls.filter(isRemappable).map((c) => c.cid))}
+                            remapped={remappedCids}
+                            activeCid={activeCid}
+                            onSelect={showControl}
+                          />
+                        </div>
+                      )}
                       <div className="rounded-2xl bg-white dark:bg-[#242426] border border-black/[0.08] dark:border-white/[0.1] divide-y divide-black/[0.06] dark:divide-white/[0.08]">
                         {controlsLoading ? (
                           <div className="p-4 space-y-2.5">
@@ -1140,23 +809,32 @@ export default function App() {
                               <div key={i} className="h-9 rounded-lg bg-black/[0.05] dark:bg-white/[0.06] animate-pulse" />
                             ))}
                           </div>
-                        ) : controls.filter((c) => (c.flags & 0x20) !== 0).length === 0 ? (
+                        ) : remappable.length === 0 ? (
                           <div className="p-4 text-[13px] text-[#86868B]">{t.noControls}</div>
                         ) : (
-                          controls
-                            .filter((c) => (c.flags & 0x20) !== 0)
-                            .map((ctrl) => {
+                          remappable.map((ctrl) => {
                             const savedAction = profile?.default_settings.remaps[ctrl.cid];
                             const currentVal =
                               customCmdCid === ctrl.cid ? "custom" : actionKey(savedAction);
                             return (
-                              <div key={ctrl.cid} className="px-4 py-3 space-y-2.5">
-                                <div className="flex items-center justify-between gap-4">
-                                  <div className="min-w-0">
+                              <div
+                                key={ctrl.cid}
+                                id={`control-${ctrl.cid}`}
+                                onMouseEnter={() => setActiveCid(ctrl.cid)}
+                                className={`px-4 py-3 space-y-2.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl ${
+                                  activeCid === ctrl.cid ? "bg-[#007AFF]/[0.07] dark:bg-[#0A84FF]/[0.14]" : ""
+                                }`}
+                              >
+                                <div className="flex items-center gap-3.5">
+                                  <KeyCap cid={ctrl.cid} fKey={ctrl.f_key} active={activeCid === ctrl.cid} />
+                                  <div className="min-w-0 flex-1">
                                     <div className="text-[13.5px] font-medium truncate">
-                                      {getControlName(ctrl.cid, ctrl.index, t.controlLabel)}
+                                      {controlName(ctrl.cid, t.controlLabel)}
                                     </div>
-                                    {savedAction?.type === "command" && savedAction.cmd && (
+                                    {isAiKey(ctrl) && currentVal !== "custom" && (
+                                      <div className="text-[12px] text-[#86868B]">{t.aiKeyHint}</div>
+                                    )}
+                                    {currentVal === "custom" && savedAction?.type === "command" && (
                                       <div className="text-[11px] text-[#86868B] truncate" dir="ltr">
                                         {savedAction.cmd}
                                       </div>
@@ -1165,10 +843,7 @@ export default function App() {
                                   <ActionMenu
                                     value={currentVal}
                                     disabled={saving}
-                                    options={PRESET_ACTIONS.map((p) => ({
-                                      label: p.label,
-                                      value: p.value,
-                                    }))}
+                                    options={optionsFor(ctrl)}
                                     onSelect={(val) => {
                                       if (val === "custom") {
                                         setCustomCmdCid(ctrl.cid);
@@ -1229,8 +904,12 @@ export default function App() {
                     </section>
 
                     {/* 4-Way Gesture Button (when mouse has Gesture Button CID 195) */}
-                    {controls.some((c) => c.cid === 195) && (
-                      <section className="space-y-2">
+                    {controls.some((c) => c.cid === GESTURE_BUTTON_CID) && (
+                      <section
+                        id={`control-${GESTURE_BUTTON_CID}`}
+                        onMouseEnter={() => setActiveCid(GESTURE_BUTTON_CID)}
+                        className="space-y-2"
+                      >
                         <div>
                           <h2 className="px-1 text-[12px] font-semibold uppercase tracking-wide text-[#86868B]">
                             {t.gesturesTitle}
@@ -1259,10 +938,7 @@ export default function App() {
                                 <ActionMenu
                                   value={currentVal}
                                   disabled={saving}
-                                  options={PRESET_ACTIONS.map((p) => ({
-                                    label: p.label,
-                                    value: p.value,
-                                  }))}
+                                  options={PRESET_ACTIONS}
                                   onSelect={(val) => {
                                     const chosen = PRESET_ACTIONS.find((p) => p.value === val);
                                     if (!chosen) return;
@@ -1286,78 +962,31 @@ export default function App() {
                       </section>
                     )}
 
-                    {/* Per-App Profiles */}
-                    <section className="space-y-2">
-                      <div>
-                        <h2 className="px-1 text-[12px] font-semibold uppercase tracking-wide text-[#86868B]">
-                          {t.appProfilesTitle}
-                        </h2>
-                        <p className="px-1 text-[12px] text-[#86868B]">{t.appProfilesSubtitle}</p>
-                      </div>
-                      <div className="rounded-2xl bg-white dark:bg-[#242426] border border-black/[0.06] dark:border-white/[0.08] p-4 space-y-3">
-                        <div className="flex gap-2">
-                          <input
-                            type="text"
-                            value={newAppMatch}
-                            onChange={(e) => setNewAppMatch(e.target.value)}
-                            placeholder={t.appMatchPlaceholder}
-                            className="flex-1 text-[13px] px-3 py-1.5 rounded-lg bg-black/[0.04] dark:bg-white/[0.06] border border-black/[0.08] dark:border-white/[0.1] outline-none"
-                          />
-                          <button
-                            onClick={() => {
-                              const trimmed = newAppMatch.trim();
-                              if (!trimmed) return;
-                              void runWrite(async () => {
-                                await invoke("add_app_rule", {
-                                  deviceName: selectedDevice.name,
-                                  appMatch: trimmed,
-                                  dpi: settings?.dpi?.current ?? null,
-                                  fnInverted: settings?.fn_inverted ?? null,
-                                });
-                                setNewAppMatch("");
-                              });
-                            }}
-                            className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-[#007AFF] text-white text-[12.5px] font-medium hover:opacity-90 transition cursor-pointer"
-                          >
-                            <Plus className="w-3.5 h-3.5" /> {t.addRule}
-                          </button>
-                        </div>
-
-                        {profile?.app_rules.map((rule) => (
-                          <div
-                            key={rule.app_match}
-                            className="px-3 py-2 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] flex items-center justify-between gap-3 text-[12.5px]"
-                          >
-                            <span className="font-medium truncate">{rule.app_match}</span>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <span className="text-[#86868B]" dir="ltr">
-                                {rule.settings.dpi ? `${rule.settings.dpi} DPI` : ""}{" "}
-                                {rule.settings.fn_inverted !== undefined && rule.settings.fn_inverted !== null
-                                  ? `Fn: ${rule.settings.fn_inverted ? "F1-F12" : "Media"}`
-                                  : ""}
-                              </span>
-                              <button
-                                type="button"
-                                aria-label="Delete rule"
-                                disabled={saving}
-                                onClick={() =>
-                                  void runWrite(() =>
-                                    invoke("remove_app_rule", {
-                                      deviceName: selectedDevice.name,
-                                      appMatch: rule.app_match,
-                                    })
-                                  )
-                                }
-                                className="p-1 rounded-md text-[#86868B] hover:text-[#FF3B30] hover:bg-[#FF3B30]/10 transition cursor-pointer disabled:opacity-50"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
+                    {settings && (
+                      <PerAppRules
+                        key={selectedDevice.id}
+                        deviceName={selectedDevice.name}
+                        settings={settings}
+                        rules={profile?.app_rules ?? []}
+                        daemonConnected={data?.daemon_connected ?? false}
+                        saving={saving}
+                        t={t}
+                        save={(action) => void runWrite(async () => void (await action()))}
+                      />
+                    )}
                   </div>
+                )}
+
+                {tab === "battery" && selectedDevice.has_battery && (
+                  <BatteryHistory
+                    key={selectedDevice.id}
+                    device={selectedDevice}
+                    solar={hasSolar}
+                    daemonConnected={data?.daemon_connected ?? false}
+                    refreshKey={data}
+                    lang={lang}
+                    t={t}
+                  />
                 )}
 
                 {tab === "diagnostics" && (

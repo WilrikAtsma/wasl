@@ -1,27 +1,28 @@
 mod active_window;
+mod app_rules;
 mod hotplug;
 mod listener;
+mod monitor;
 mod uinput;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, RwLock};
-use zbus::{interface, object_server::SignalEmitter, zvariant::Type};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::RwLock;
+use zbus::{fdo, interface, object_server::SignalEmitter, zvariant::Type};
 
-use logilinux_hidpp::features::id as feat_id;
-use logilinux_hidpp::profiles::{
-    load_profile, save_profile, DeviceProfile, GestureMappings, RemapAction,
-};
-use logilinux_hidpp::settings::DeviceSettingsSnapshot;
-use logilinux_hidpp::{
-    detect_conflicting_daemons, discover_hidraw_devices, HidppClient, HidppError, HidrawTransport,
-    TransportInfo,
-};
+use logilinux_hidpp::detect_conflicting_daemons;
+use logilinux_hidpp::devices::{self, ScannedDevice};
+use logilinux_hidpp::profiles::{GestureMappings, RemapAction};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+use monitor::{Event, Monitor};
+
+const OBJECT_PATH: &str = "/org/logilinux/Daemon";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct FeatureSnapshot {
     pub index: u8,
     pub id: u16,
@@ -32,7 +33,7 @@ pub struct FeatureSnapshot {
     pub engineering: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct DeviceSnapshot {
     pub id: String,
     pub path: String,
@@ -59,146 +60,48 @@ pub struct ConflictSnapshot {
 pub struct DaemonState {
     pub devices: Vec<DeviceSnapshot>,
     pub conflicts: Vec<ConflictSnapshot>,
+    /// Last light measurement of solar devices, by device ID. Clock time, because an `Instant` does
+    /// not count the time the computer sleeps: yesterday's light would look recent.
+    pub light: HashMap<String, (u16, SystemTime)>,
 }
 
-fn parse_device_id(id: &str) -> Result<(String, u8), String> {
-    let (path, idx_str) = id
-        .rsplit_once(':')
-        .ok_or_else(|| format!("Invalid device id: {id}"))?;
-    let hex = idx_str.strip_prefix("0x").unwrap_or(idx_str);
-    let idx = u8::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-    Ok((path.to_string(), idx))
-}
-
-fn daemon_feature_cache() -> &'static Mutex<HashMap<String, (Vec<logilinux_hidpp::FeatureEntry>, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Vec<logilinux_hidpp::FeatureEntry>, String)>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn with_device_client<F, R>(device_id: &str, f: F) -> Result<R, String>
-where
-    F: FnOnce(&HidppClient<'_, HidrawTransport>, u8, &[logilinux_hidpp::FeatureEntry], &str) -> Result<R, String>,
-{
-    let (path, idx) = parse_device_id(device_id)?;
-    let endpoints = discover_hidraw_devices().map_err(|e| e.to_string())?;
-    let ep = endpoints
-        .into_iter()
-        .find(|e| e.path == path)
-        .ok_or_else(|| format!("Device {path} not found"))?;
-    let transport = HidrawTransport::open(ep.clone()).map_err(|e| e.to_string())?;
-    let client = HidppClient::new(&transport).with_timeout(Duration::from_millis(1200));
-
-    let cached = daemon_feature_cache().lock().unwrap().get(device_id).cloned();
-    let (features, name) = if let Some(pair) = cached {
-        pair
-    } else {
-        let features = client.enumerate_features(idx).map_err(|e| e.to_string())?;
-        let name = client
-            .get_device_name(idx, &features)
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ep.hid_name);
-        daemon_feature_cache()
-            .lock()
-            .unwrap()
-            .insert(device_id.to_string(), (features.clone(), name.clone()));
-        (features, name)
-    };
-    f(&client, idx, &features, &name)
-}
-
-pub fn scan_all_devices() -> Vec<DeviceSnapshot> {
-    let Ok(endpoints) = discover_hidraw_devices() else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    for ep in endpoints {
-        let indices: Vec<u8> = if ep.is_receiver {
-            (1..=6).collect()
-        } else {
-            vec![0xFF]
-        };
-        probe_endpoint(&ep, &indices, &mut out);
-    }
-    out
-}
-
-fn probe_endpoint(ep: &TransportInfo, indices: &[u8], out: &mut Vec<DeviceSnapshot>) {
-    let Ok(transport) = HidrawTransport::open(ep.clone()) else {
-        return;
-    };
-    let client = HidppClient::new(&transport).with_timeout(Duration::from_millis(1500));
-
-    for &idx in indices {
-        let (maj, min) = match client.ping(idx) {
-            Ok(v) => v,
-            Err(HidppError::Timeout { .. }) => {
-                std::thread::sleep(Duration::from_millis(120));
-                match client.ping(idx) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                }
-            }
-            Err(_) => continue,
-        };
-
-        let features = client.enumerate_features(idx).unwrap_or_default();
-        let name = client
-            .get_device_name(idx, &features)
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| ep.hid_name.clone());
-        let kind = client
-            .get_device_type(idx, &features)
-            .ok()
-            .flatten()
-            .map(|k| k.to_string())
-            .unwrap_or_else(|| "Unknown".into());
-        let bat = client.get_battery(idx, &features).ok().flatten();
-
-        let feat_snaps = features
-            .iter()
-            .map(|f| FeatureSnapshot {
-                index: f.index,
-                id: f.id,
-                name: f.name().to_string(),
-                version: f.version,
-                hidden: f.flags.is_hidden(),
-                obsolete: f.flags.is_obsolete(),
-                engineering: f.flags.is_engineering(),
-            })
-            .collect();
-
-        out.push(DeviceSnapshot {
-            id: format!("{}:0x{:02X}", ep.path, idx),
-            path: ep.path.clone(),
-            device_idx: idx,
-            name,
-            kind,
-            bus: ep.bus.to_string(),
-            protocol: format!("{maj}.{min}"),
-            has_battery: bat.is_some(),
-            battery_percent: bat
-                .as_ref()
+impl From<&ScannedDevice> for DeviceSnapshot {
+    fn from(d: &ScannedDevice) -> Self {
+        let battery = d.battery.as_ref();
+        Self {
+            id: d.id.clone(),
+            path: d.endpoint.path.clone(),
+            device_idx: d.key.device_idx,
+            name: d.meta.name.clone(),
+            kind: d.meta.kind.clone(),
+            bus: d.endpoint.bus.to_string(),
+            protocol: d.meta.protocol.clone(),
+            has_battery: battery.is_some(),
+            battery_percent: battery
                 .and_then(|b| b.percentage)
-                .map(i32::from)
-                .unwrap_or(-1),
-            battery_level: bat
-                .as_ref()
+                .map_or(-1, i32::from),
+            battery_level: battery
                 .and_then(|b| b.level_label)
-                .unwrap_or("")
+                .unwrap_or_default()
                 .to_string(),
-            charging_status: bat
-                .as_ref()
-                .map(|b| b.charging.to_string())
-                .unwrap_or_else(|| "Unknown".into()),
-            external_power: bat.as_ref().and_then(|b| b.external_power).unwrap_or(false),
-            features: feat_snaps,
-        });
+            charging_status: battery
+                .map_or_else(|| "Unknown".into(), |b| b.charging.to_string()),
+            external_power: battery.and_then(|b| b.external_power).unwrap_or(false),
+            features: d
+                .meta
+                .features
+                .iter()
+                .map(|f| FeatureSnapshot {
+                    index: f.index,
+                    id: f.id,
+                    name: f.name().to_string(),
+                    version: f.version,
+                    hidden: f.flags.is_hidden(),
+                    obsolete: f.flags.is_obsolete(),
+                    engineering: f.flags.is_engineering(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -214,6 +117,21 @@ pub fn scan_conflicts() -> Vec<ConflictSnapshot> {
 
 pub struct LogiLinuxDbus {
     state: Arc<RwLock<DaemonState>>,
+    events: UnboundedSender<Event>,
+}
+
+/// Run device I/O off the async threads and turn its error into a D-Bus error.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> fdo::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| fdo::Error::Failed(e.to_string()))?
+        .map_err(fdo::Error::Failed)
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(json: &str) -> fdo::Result<T> {
+    serde_json::from_str(json).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))
 }
 
 #[interface(name = "org.logilinux.Daemon")]
@@ -226,52 +144,46 @@ impl LogiLinuxDbus {
         self.state.read().await.conflicts.clone()
     }
 
-    async fn refresh(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> Vec<DeviceSnapshot> {
-        let devices = tokio::task::spawn_blocking(scan_all_devices)
+    async fn refresh(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> Vec<DeviceSnapshot> {
+        let report = tokio::task::spawn_blocking(devices::scan)
             .await
             .unwrap_or_default();
         let conflicts = tokio::task::spawn_blocking(scan_conflicts)
             .await
             .unwrap_or_default();
+        let devices: Vec<DeviceSnapshot> = report.devices.iter().map(Into::into).collect();
 
         {
             let mut guard = self.state.write().await;
             guard.devices = devices.clone();
             guard.conflicts = conflicts;
         }
+        // The monitor sets up any device this scan found first
+        let _ = self.events.send(Event::Rescan);
         let _ = Self::devices_changed(&emitter).await;
         devices
     }
 
-    async fn get_device_settings(&self, device_id: String) -> zbus::fdo::Result<String> {
-        let snap: DeviceSettingsSnapshot = tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, _| {
-                Ok(client.read_device_settings(idx, feats))
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)?;
-
-        serde_json::to_string(&snap).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    /// Light on solar devices: (device ID, lux, seconds since it was measured).
+    async fn get_light_readings(&self) -> Vec<(String, u16, u64)> {
+        let state = self.state.read().await;
+        state
+            .light
+            .iter()
+            .map(|(id, (lux, at))| (id.clone(), *lux, at.elapsed().unwrap_or_default().as_secs()))
+            .collect()
     }
 
-    async fn set_dpi(&self, device_id: String, dpi: u16) -> zbus::fdo::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client.set_dpi(idx, feats, dpi).map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.dpi = Some(dpi);
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    async fn get_device_settings(&self, device_id: String) -> fdo::Result<String> {
+        let settings = blocking(move || devices::read_settings(&device_id)).await?;
+        serde_json::to_string(&settings).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_dpi(&self, device_id: String, dpi: u16) -> fdo::Result<()> {
+        blocking(move || devices::set_dpi(&device_id, dpi)).await
     }
 
     async fn set_smart_shift(
@@ -279,25 +191,8 @@ impl LogiLinuxDbus {
         device_id: String,
         ratchet: bool,
         threshold: u8,
-    ) -> zbus::fdo::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client
-                    .set_smart_shift(idx, feats, ratchet, threshold)
-                    .map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.smart_shift_ratchet = Some(ratchet);
-                prof.default_settings.smart_shift_threshold = Some(threshold);
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    ) -> fdo::Result<()> {
+        blocking(move || devices::set_smart_shift(&device_id, ratchet, threshold)).await
     }
 
     async fn set_hires_wheel(
@@ -305,25 +200,8 @@ impl LogiLinuxDbus {
         device_id: String,
         hires: bool,
         invert: bool,
-    ) -> zbus::fdo::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client
-                    .set_hires_wheel(idx, feats, hires, invert)
-                    .map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.hires_wheel = Some(hires);
-                prof.default_settings.invert_scroll = Some(invert);
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    ) -> fdo::Result<()> {
+        blocking(move || devices::set_hires_wheel(&device_id, hires, invert)).await
     }
 
     async fn set_thumb_wheel(
@@ -331,109 +209,29 @@ impl LogiLinuxDbus {
         device_id: String,
         divert: bool,
         invert: bool,
-    ) -> zbus::fdo::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client
-                    .set_thumb_wheel(idx, feats, divert, invert)
-                    .map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.invert_thumb_wheel = Some(invert);
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    ) -> fdo::Result<()> {
+        blocking(move || devices::set_thumb_wheel(&device_id, divert, invert)).await
     }
 
     async fn set_gesture_mappings(
         &self,
         device_id: String,
         gestures_json: String,
-    ) -> zbus::fdo::Result<()> {
-        let gestures: GestureMappings = serde_json::from_str(&gestures_json)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let any_active = gestures.tap.is_some()
-            || gestures.up.is_some()
-            || gestures.down.is_some()
-            || gestures.left.is_some()
-            || gestures.right.is_some();
-
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client
-                    .set_control_divert_ex(idx, feats, 195, any_active, any_active)
-                    .map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.gestures = gestures;
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    ) -> fdo::Result<()> {
+        let gestures: GestureMappings = from_json(&gestures_json)?;
+        blocking(move || devices::set_gesture_mappings(&device_id, gestures)).await
     }
 
-    async fn set_fn_inversion(&self, device_id: String, inverted: bool) -> zbus::fdo::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client
-                    .set_fn_inversion(idx, feats, inverted)
-                    .map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.fn_inverted = Some(inverted);
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    async fn set_fn_inversion(&self, device_id: String, inverted: bool) -> fdo::Result<()> {
+        blocking(move || devices::set_fn_inversion(&device_id, inverted)).await
     }
 
-    async fn set_os_platform(&self, device_id: String, platform_idx: u8) -> zbus::fdo::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client
-                    .set_os_platform(idx, feats, platform_idx)
-                    .map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.os_platform = Some(platform_idx);
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    async fn set_os_platform(&self, device_id: String, platform_idx: u8) -> fdo::Result<()> {
+        blocking(move || devices::set_os_platform(&device_id, platform_idx)).await
     }
 
-    async fn set_current_host(&self, device_id: String, host_idx: u8) -> zbus::fdo::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, _| {
-                client
-                    .set_current_host(idx, feats, host_idx)
-                    .map_err(|e| e.to_string())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    async fn set_current_host(&self, device_id: String, host_idx: u8) -> fdo::Result<()> {
+        blocking(move || devices::set_current_host(&device_id, host_idx)).await
     }
 
     async fn set_control_remap(
@@ -441,54 +239,40 @@ impl LogiLinuxDbus {
         device_id: String,
         cid: u16,
         action_json: String,
-    ) -> zbus::fdo::Result<()> {
-        let action: RemapAction = serde_json::from_str(&action_json)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let divert = !matches!(action, RemapAction::Default);
-
-        tokio::task::spawn_blocking(move || {
-            with_device_client(&device_id, |client, idx, feats, name| {
-                client
-                    .set_control_divert(idx, feats, cid, divert)
-                    .map_err(|e| e.to_string())?;
-                let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                });
-                prof.default_settings.remaps.insert(cid, action);
-                let _ = save_profile(&prof);
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
+    ) -> fdo::Result<()> {
+        let action: RemapAction = from_json(&action_json)?;
+        blocking(move || devices::set_control_remap(&device_id, cid, action)).await
     }
 
-    async fn test_uinput_action(&self, action_json: String) -> zbus::fdo::Result<()> {
-        let action: RemapAction = serde_json::from_str(&action_json)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        tokio::task::spawn_blocking(move || {
+    async fn test_uinput_action(&self, action_json: String) -> fdo::Result<()> {
+        let action: RemapAction = from_json(&action_json)?;
+        blocking(move || {
             let mut vdev = uinput::VirtualInput::open().map_err(|e| e.to_string())?;
             vdev.execute_action(&action);
-            Ok::<(), String>(())
+            Ok(())
         })
         .await
-        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-        .map_err(zbus::fdo::Error::Failed)
     }
 
     #[zbus(signal)]
     async fn devices_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
+pub async fn emit_devices_changed(conn: &zbus::Connection) {
+    if let Ok(iface) = conn
+        .object_server()
+        .interface::<_, LogiLinuxDbus>(OBJECT_PATH)
+        .await
+    {
+        let _ = LogiLinuxDbus::devices_changed(iface.signal_emitter()).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let initial_devices = tokio::task::spawn_blocking(scan_all_devices).await?;
-    let initial_conflicts = tokio::task::spawn_blocking(scan_conflicts).await?;
-
-    if !initial_conflicts.is_empty() {
-        let names: Vec<String> = initial_conflicts
+    let conflicts = scan_conflicts();
+    if !conflicts.is_empty() {
+        let names: Vec<String> = conflicts
             .iter()
             .map(|c| format!("{} ({})", c.name, c.pid))
             .collect();
@@ -496,142 +280,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = Arc::new(RwLock::new(DaemonState {
-        devices: initial_devices.clone(),
-        conflicts: initial_conflicts,
+        conflicts,
+        ..Default::default()
     }));
+    let (events, event_queue) = unbounded_channel();
 
-    let mut active_listeners: HashSet<String> = HashSet::new();
-    for dev in &initial_devices {
-        let dev_id = dev.id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = with_device_client(&dev_id, |c, idx, f, name| {
-                c.apply_saved_profile(idx, f, name);
-                Ok(())
-            });
-        })
-        .await;
-        if let Some(reprog) = dev.features.iter().find(|f| f.id == feat_id::REPROG_CONTROLS_V4) {
-            active_listeners.insert(dev.id.clone());
-            listener::spawn_device_listener(
-                dev.path.clone(),
-                dev.name.clone(),
-                dev.device_idx,
-                reprog.index,
-            );
-        }
-    }
-
+    // Claim the name first: a second daemon must stop here, before it touches any device
     let conn = zbus::connection::Builder::session()?
         .name("org.logilinux.Daemon")?
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
         .serve_at(
-            "/org/logilinux/Daemon",
+            OBJECT_PATH,
             LogiLinuxDbus {
                 state: Arc::clone(&state),
+                events: events.clone(),
             },
         )?
         .build()
         .await?;
-
     println!("logilinuxd listening on session D-Bus (org.logilinux.Daemon)");
 
-    let hotplug_notify = Arc::new(Notify::new());
-    hotplug::spawn_hidraw_hotplug_monitor(Arc::clone(&hotplug_notify));
-
-    // Event-driven hot-plug + periodic battery/active-window refresh loop
-    let bg_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        let mut last_app: Option<String> = None;
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = hotplug_notify.notified() => {}
-            }
-            let devices = tokio::task::spawn_blocking(scan_all_devices)
-                .await
-                .unwrap_or_default();
-            let conflicts = tokio::task::spawn_blocking(scan_conflicts)
-                .await
-                .unwrap_or_default();
-            let active_app = tokio::task::spawn_blocking(active_window::detect_active_app)
-                .await
-                .ok()
-                .flatten();
-
-            for dev in &devices {
-                if !active_listeners.contains(&dev.id) {
-                    if let Some(reprog) =
-                        dev.features.iter().find(|f| f.id == feat_id::REPROG_CONTROLS_V4)
-                    {
-                        active_listeners.insert(dev.id.clone());
-                        listener::spawn_device_listener(
-                            dev.path.clone(),
-                            dev.name.clone(),
-                            dev.device_idx,
-                            reprog.index,
-                        );
-                    }
-                }
-            }
-
-            if active_app != last_app {
-                if let Some(ref app) = active_app {
-                    for dev in &devices {
-                        if let Some(prof) = load_profile(&dev.name) {
-                            if let Some(rule) = prof
-                                .app_rules
-                                .iter()
-                                .find(|r| app.to_lowercase().contains(&r.app_match.to_lowercase()))
-                            {
-                                let dev_id = dev.id.clone();
-                                let dpi = rule.settings.dpi;
-                                let fn_inv = rule.settings.fn_inverted;
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = with_device_client(&dev_id, |c, idx, f, _| {
-                                        if let Some(d) = dpi {
-                                            let _ = c.set_dpi(idx, f, d);
-                                        }
-                                        if let Some(inv) = fn_inv {
-                                            let _ = c.set_fn_inversion(idx, f, inv);
-                                        }
-                                        Ok(())
-                                    });
-                                })
-                                .await;
-                            }
-                        }
-                    }
-                }
-                last_app = active_app;
-            }
-
-            let changed = {
-                let mut guard = bg_state.write().await;
-                let changed = guard.devices.len() != devices.len()
-                    || guard.devices.iter().zip(&devices).any(|(a, b)| {
-                        a.id != b.id
-                            || a.battery_percent != b.battery_percent
-                            || a.charging_status != b.charging_status
-                            || a.external_power != b.external_power
-                    });
-                guard.devices = devices;
-                guard.conflicts = conflicts;
-                changed
-            };
-
-            if changed {
-                if let Ok(iface_ref) = conn
-                    .object_server()
-                    .interface::<_, LogiLinuxDbus>("/org/logilinux/Daemon")
-                    .await
-                {
-                    let _ = LogiLinuxDbus::devices_changed(iface_ref.signal_emitter()).await;
-                }
-            }
-        }
-    });
-
-    std::future::pending::<()>().await;
+    hotplug::spawn_hidraw_hotplug_monitor(events.clone());
+    Monitor::new(state, events).run(conn, event_queue).await?;
     Ok(())
 }

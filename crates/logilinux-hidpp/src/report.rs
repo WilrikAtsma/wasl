@@ -8,7 +8,7 @@ pub const SHORT_LEN: usize = 7;
 pub const LONG_LEN: usize = 20;
 pub const VERY_LONG_LEN: usize = 64;
 
-/// Software ID nibble (1..=15) used to correlate our requests with responses.
+/// Default software ID nibble. The live transport replaces it with a fresh one per request.
 pub const SOFTWARE_ID: u8 = 0x0A;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

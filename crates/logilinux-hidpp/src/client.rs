@@ -107,17 +107,9 @@ impl<'a, T: HidTransport + ?Sized> HidppClient<'a, T> {
         self
     }
 
-    pub(crate) fn call_raw(
-        &self,
-        device_idx: u8,
-        feature_idx: u8,
-        function_id: u8,
-        params: &[u8],
-    ) -> Result<HidppReport> {
-        self.call(device_idx, feature_idx, function_id, params)
-    }
-
-    pub(crate) fn call_read(
+    /// Send a request, and once more if the device did not answer: an idle device often misses the
+    /// first one while it wakes up. Safe for writes too, because they all set an absolute value.
+    pub(crate) fn call_retry(
         &self,
         device_idx: u8,
         feature_idx: u8,
@@ -125,16 +117,15 @@ impl<'a, T: HidTransport + ?Sized> HidppClient<'a, T> {
         params: &[u8],
     ) -> Result<HidppReport> {
         match self.call(device_idx, feature_idx, function_id, params) {
-            Ok(r) => Ok(r),
             Err(HidppError::Timeout { .. }) => {
                 std::thread::sleep(Duration::from_millis(50));
                 self.call(device_idx, feature_idx, function_id, params)
             }
-            Err(e) => Err(e),
+            other => other,
         }
     }
 
-    fn call(
+    pub(crate) fn call(
         &self,
         device_idx: u8,
         feature_idx: u8,
@@ -167,7 +158,7 @@ impl<'a, T: HidTransport + ?Sized> HidppClient<'a, T> {
     /// Resolve a feature ID to its runtime index, type flags, and version via `IRoot::getFeature`.
     pub fn get_feature(&self, device_idx: u8, feature_id: u16) -> Result<Option<FeatureEntry>> {
         let [hi, lo] = feature_id.to_be_bytes();
-        let resp = self.call(device_idx, 0x00, 0x00, &[hi, lo, 0x00])?;
+        let resp = self.call_retry(device_idx, 0x00, 0x00, &[hi, lo, 0x00])?;
         if resp.params.len() < 3 {
             return Err(HidppError::InvalidReport(
                 "getFeature response shorter than 3 parameter bytes".into(),
@@ -237,7 +228,7 @@ impl<'a, T: HidTransport + ?Sized> HidppClient<'a, T> {
         };
         feat.require_version(0, 5)?;
 
-        let len_resp = self.call_read(device_idx, feat.index, 0x00, &[])?;
+        let len_resp = self.call_retry(device_idx, feat.index, 0x00, &[])?;
         let total_len = len_resp.params.first().copied().unwrap_or(0) as usize;
         if total_len == 0 || total_len > 64 {
             return Ok(None);
@@ -246,7 +237,7 @@ impl<'a, T: HidTransport + ?Sized> HidppClient<'a, T> {
         let mut name_bytes = Vec::with_capacity(total_len);
         while name_bytes.len() < total_len {
             let offset = name_bytes.len() as u8;
-            let chunk_resp = self.call_read(device_idx, feat.index, 0x01, &[offset])?;
+            let chunk_resp = self.call_retry(device_idx, feat.index, 0x01, &[offset])?;
             let remaining = total_len - name_bytes.len();
             let take = remaining.min(chunk_resp.params.len());
             if take == 0 {
@@ -333,24 +324,37 @@ impl<'a, T: HidTransport + ?Sized> HidppClient<'a, T> {
 
         if let Some(feat) = features.iter().find(|f| f.id == id::BATTERY_LEVEL_STATUS) {
             feat.require_version(0, 1)?;
+            let caps = self.call(device_idx, feat.index, 0x01, &[])?;
             let resp = self.call(device_idx, feat.index, 0x00, &[])?;
-            let pct = resp.params.first().copied().unwrap_or(0);
-            let st_raw = resp.params.get(2).copied().unwrap_or(0);
-            let charging = match st_raw {
+            let param = |r: &HidppReport, i: usize| r.params.get(i).copied().unwrap_or(0);
+
+            let charging = match param(&resp, 2) {
                 0 => ChargingStatus::Discharging,
-                1 => ChargingStatus::Charging,
-                2 => ChargingStatus::SlowCharging,
+                1 | 2 => ChargingStatus::Charging, // 2: final stage
                 3 => ChargingStatus::Complete,
                 4 => ChargingStatus::SlowCharging,
                 5..=7 => ChargingStatus::Error,
                 other => ChargingStatus::Unknown(other),
             };
+            // Only known while discharging: in every other state the device reports 0.
+            let charge = match (charging, param(&resp, 0)) {
+                (ChargingStatus::Complete, 0) => Some(100),
+                (_, 0) => None,
+                (_, charge) => Some(charge),
+            };
+            // Most devices know a few steps only. Then 100 means "full", not 100%.
+            let in_percent = param(&caps, 0) >= 10 && (param(&caps, 1) & 0x02) != 0;
             return Ok(Some(BatteryInfo {
-                percentage: Some(pct),
-                level_label: None,
+                percentage: charge.filter(|_| in_percent),
+                level_label: charge.filter(|_| !in_percent).map(|c| match c {
+                    0..=10 => "Critical",
+                    11..=30 => "Low",
+                    31..=80 => "Good",
+                    _ => "Full",
+                }),
                 voltage_mv: None,
                 charging,
-                rechargeable: None,
+                rechargeable: Some((param(&caps, 1) & 0x04) != 0),
                 external_power: None,
                 source_feature: id::BATTERY_LEVEL_STATUS,
             }));
@@ -393,10 +397,12 @@ mod tests {
     fn mock_info() -> TransportInfo {
         TransportInfo {
             path: "/dev/hidraw99".into(),
+            instance: "0005:046D:0000.0001".into(),
             vendor_id: 0x046D,
             product_id: 0xB371,
             bus: BusKind::Bluetooth,
             hid_name: "Slim Solar+ K980".into(),
+            uniq: String::new(),
             supports_short: false,
             supports_long: true,
             is_receiver: false,
@@ -513,5 +519,28 @@ mod tests {
             err,
             HidppError::LegacyProtocol { major: 1, minor: 0 }
         ));
+    }
+
+    #[test]
+    fn step_battery_has_no_percentage_and_no_level_while_charging() {
+        let features = vec![FeatureEntry {
+            index: 8,
+            id: id::BATTERY_LEVEL_STATUS,
+            version: 1,
+            flags: FeatureFlags(0),
+        }];
+        // (charge, status) as sent by an MX Master 3, which knows 4 steps
+        let read = |charge: u8, status: u8| {
+            let mock = MockTransport::new(mock_info());
+            mock.push_ok_bytes(&long_resp(0xFF, 0x08, 0x01, &[4, 0x04, 0xC0, 0x78]));
+            mock.push_ok_bytes(&long_resp(0xFF, 0x08, 0x00, &[charge, 0, status]));
+            let b = HidppClient::new(&mock).get_battery(0xFF, &features).unwrap().unwrap();
+            assert_eq!(b.percentage, None);
+            (b.level_label, b.charging)
+        };
+        assert_eq!(read(100, 0), (Some("Full"), ChargingStatus::Discharging));
+        assert_eq!(read(20, 0), (Some("Low"), ChargingStatus::Discharging));
+        assert_eq!(read(0, 1), (None, ChargingStatus::Charging));
+        assert_eq!(read(0, 3), (Some("Full"), ChargingStatus::Complete));
     }
 }

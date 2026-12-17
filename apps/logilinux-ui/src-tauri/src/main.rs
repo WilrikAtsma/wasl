@@ -1,39 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::{HashMap, HashSet};
+mod apps;
+mod single_instance;
+
+use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
-#[derive(Clone)]
-struct CachedDeviceMeta {
-    name: String,
-    kind: String,
-    protocol: String,
-    features: Vec<FeatureEntry>,
-}
-
-fn device_cache() -> &'static Mutex<HashMap<String, CachedDeviceMeta>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, CachedDeviceMeta>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    Manager, WindowEvent,
+    AppHandle, Emitter, Manager, WindowEvent,
 };
 use zbus::{proxy, zvariant::Type};
 
+use logilinux_hidpp::{detect_conflicting_daemons, discover_hidraw_devices};
+use logilinux_hidpp::devices::{self, DeviceKey, ScannedDevice};
+use logilinux_hidpp::history::{self, BatteryPoint, Trend};
 use logilinux_hidpp::profiles::{
-    load_profile, profiles_dir, save_profile, AppProfileRule, DeviceProfile, GestureMappings,
-    ProfileSettings, RemapAction,
+    read_profile, update_profile, AppProfileRule, DeviceProfile, GestureMappings, ProfileSettings,
+    RemapAction,
 };
-use logilinux_hidpp::settings::DeviceSettingsSnapshot;
-use logilinux_hidpp::{
-    detect_conflicting_daemons, discover_hidraw_devices, FeatureEntry, HidppClient, HidppError,
-    HidrawTransport, TransportInfo,
-};
+use logilinux_hidpp::settings::{ControlInfo, DeviceSettingsSnapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct FeatureView {
@@ -74,6 +64,16 @@ pub struct DashboardPayload {
     pub daemon_connected: bool,
     pub devices: Vec<DeviceView>,
     pub conflicts: Vec<ConflictView>,
+    /// Connected devices we may not open, because the udev rule is missing.
+    pub inaccessible: Vec<String>,
+    pub light: Vec<LightReading>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LightReading {
+    device_id: String,
+    lux: u16,
+    seconds_ago: u64,
 }
 
 #[proxy(
@@ -85,6 +85,7 @@ trait LogiLinuxDaemon {
     async fn list_devices(&self) -> zbus::Result<Vec<DeviceView>>;
     async fn get_conflicts(&self) -> zbus::Result<Vec<ConflictView>>;
     async fn refresh(&self) -> zbus::Result<Vec<DeviceView>>;
+    async fn get_light_readings(&self) -> zbus::Result<Vec<(String, u16, u64)>>;
     async fn get_device_settings(&self, device_id: &str) -> zbus::Result<String>;
     async fn set_dpi(&self, device_id: &str, dpi: u16) -> zbus::Result<()>;
     async fn set_smart_shift(&self, device_id: &str, ratchet: bool, threshold: u8) -> zbus::Result<()>;
@@ -95,166 +96,35 @@ trait LogiLinuxDaemon {
     async fn set_os_platform(&self, device_id: &str, platform_idx: u8) -> zbus::Result<()>;
     async fn set_current_host(&self, device_id: &str, host_idx: u8) -> zbus::Result<()>;
     async fn set_control_remap(&self, device_id: &str, cid: u16, action_json: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn devices_changed(&self) -> zbus::Result<()>;
 }
 
-fn parse_device_id(id: &str) -> Result<(String, u8), String> {
-    let (path, idx_str) = id
-        .rsplit_once(':')
-        .ok_or_else(|| format!("Invalid device id: {id}"))?;
-    let hex = idx_str.strip_prefix("0x").unwrap_or(idx_str);
-    let idx = u8::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-    Ok((path.to_string(), idx))
-}
-
-fn with_direct_client<F, R>(device_id: &str, f: F) -> Result<R, String>
-where
-    F: FnOnce(&HidppClient<'_, HidrawTransport>, u8, &[FeatureEntry], &str) -> Result<R, String>,
-{
-    let (path, idx) = parse_device_id(device_id)?;
-    let endpoints = discover_hidraw_devices().map_err(|e| e.to_string())?;
-    let ep = endpoints
-        .into_iter()
-        .find(|e| e.path == path)
-        .ok_or_else(|| format!("Device {path} not found"))?;
-    let transport = HidrawTransport::open(ep.clone()).map_err(|e| e.to_string())?;
-    let client = HidppClient::new(&transport).with_timeout(Duration::from_millis(1200));
-
-    let cached = device_cache().lock().unwrap().get(device_id).cloned();
-    let (features, name) = if let Some(meta) = cached {
-        (meta.features, meta.name)
-    } else {
-        let features = client.enumerate_features(idx).map_err(|e| e.to_string())?;
-        let name = client
-            .get_device_name(idx, &features)
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ep.hid_name);
-        (features, name)
-    };
-    f(&client, idx, &features, &name)
-}
-
-fn direct_scan_devices() -> Vec<DeviceView> {
-    let Ok(endpoints) = discover_hidraw_devices() else {
-        return Vec::new();
-    };
-    let mut results: Vec<Vec<DeviceView>> = std::thread::scope(|s| {
-        let handles: Vec<_> = endpoints
-            .into_iter()
-            .map(|ep| {
-                s.spawn(move || {
-                    let mut local = Vec::new();
-                    let indices: Vec<u8> = if ep.is_receiver {
-                        (1..=6).collect()
-                    } else {
-                        vec![0xFF]
-                    };
-                    probe_endpoint(&ep, &indices, &mut local);
-                    local
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut out = Vec::new();
-    for r in results.drain(..) {
-        out.extend(r);
-    }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    out
-}
-
-fn probe_endpoint(ep: &TransportInfo, indices: &[u8], out: &mut Vec<DeviceView>) {
-    let Ok(transport) = HidrawTransport::open(ep.clone()) else {
-        return;
-    };
-    let client = HidppClient::new(&transport).with_timeout(Duration::from_millis(1200));
-
-    for &idx in indices {
-        let dev_key = format!("{}:0x{:02X}", ep.path, idx);
-        let cached = device_cache().lock().unwrap().get(&dev_key).cloned();
-
-        let (maj_min, features, name, kind) = if let Some(meta) = cached {
-            (meta.protocol, meta.features, meta.name, meta.kind)
-        } else {
-            let (maj, min) = match client.ping(idx) {
-                Ok(v) => v,
-                Err(HidppError::Timeout { .. }) => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    match client.ping(idx) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    }
-                }
-                Err(_) => continue,
-            };
-
-            let features = client.enumerate_features(idx).unwrap_or_default();
-            let name = client
-                .get_device_name(idx, &features)
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ep.hid_name.clone());
-            let kind = client
-                .get_device_type(idx, &features)
-                .ok()
-                .flatten()
-                .map(|k| k.to_string())
-                .unwrap_or_else(|| "Unknown".into());
-            let proto = format!("{maj}.{min}");
-
-            if !features.is_empty() {
-                device_cache().lock().unwrap().insert(
-                    dev_key.clone(),
-                    CachedDeviceMeta {
-                        name: name.clone(),
-                        kind: kind.clone(),
-                        protocol: proto.clone(),
-                        features: features.clone(),
-                    },
-                );
-            }
-            (proto, features, name, kind)
-        };
-
-        static APPLIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-        let applied = APPLIED.get_or_init(|| Mutex::new(HashSet::new()));
-        if applied.lock().unwrap().insert(dev_key.clone()) {
-            client.apply_saved_profile(idx, &features, &name);
-        }
-
-        let bat = client.get_battery(idx, &features).ok().flatten();
-
-        out.push(DeviceView {
-            id: dev_key,
-            path: ep.path.clone(),
-            device_idx: idx,
-            name,
-            kind,
-            bus: ep.bus.to_string(),
-            protocol: maj_min,
-            has_battery: bat.is_some(),
-            battery_percent: bat
-                .as_ref()
+impl From<&ScannedDevice> for DeviceView {
+    fn from(d: &ScannedDevice) -> Self {
+        let battery = d.battery.as_ref();
+        Self {
+            id: d.id.clone(),
+            path: d.endpoint.path.clone(),
+            device_idx: d.key.device_idx,
+            name: d.meta.name.clone(),
+            kind: d.meta.kind.clone(),
+            bus: d.endpoint.bus.to_string(),
+            protocol: d.meta.protocol.clone(),
+            has_battery: battery.is_some(),
+            battery_percent: battery
                 .and_then(|b| b.percentage)
-                .map(i32::from)
-                .unwrap_or(-1),
-            battery_level: bat
-                .as_ref()
+                .map_or(-1, i32::from),
+            battery_level: battery
                 .and_then(|b| b.level_label)
-                .unwrap_or("")
+                .unwrap_or_default()
                 .to_string(),
-            charging_status: bat
-                .as_ref()
-                .map(|b| b.charging.to_string())
-                .unwrap_or_else(|| "Unknown".into()),
-            external_power: bat.as_ref().and_then(|b| b.external_power).unwrap_or(false),
-            features: features
+            charging_status: battery
+                .map_or_else(|| "Unknown".into(), |b| b.charging.to_string()),
+            external_power: battery.and_then(|b| b.external_power).unwrap_or(false),
+            features: d
+                .meta
+                .features
                 .iter()
                 .map(|f| FeatureView {
                     index: f.index,
@@ -266,8 +136,23 @@ fn probe_endpoint(ep: &TransportInfo, indices: &[u8], out: &mut Vec<DeviceView>)
                     engineering: f.flags.is_engineering(),
                 })
                 .collect(),
-        });
+        }
     }
+}
+
+/// Scan without the daemon, applying the saved profile to each new connection.
+fn direct_scan_devices() -> Vec<DeviceView> {
+    static APPLIED: OnceLock<Mutex<HashSet<DeviceKey>>> = OnceLock::new();
+    let mut applied = APPLIED.get_or_init(Default::default).lock().unwrap();
+
+    let devices = devices::scan().devices;
+    applied.retain(|key| devices.iter().any(|d| d.key == *key));
+    for device in &devices {
+        if !applied.contains(&device.key) && devices::apply_saved_profile(device).is_ok() {
+            applied.insert(device.key.clone());
+        }
+    }
+    devices.iter().map(Into::into).collect()
 }
 
 fn direct_scan_conflicts() -> Vec<ConflictView> {
@@ -280,215 +165,162 @@ fn direct_scan_conflicts() -> Vec<ConflictView> {
         .collect()
 }
 
-async fn try_daemon_proxy() -> Option<LogiLinuxDaemonProxy<'static>> {
-    let conn = zbus::Connection::session().await.ok()?;
-    LogiLinuxDaemonProxy::new(&conn).await.ok()
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Whether the call failed because no (recent enough) daemon is running, not because it said no.
+fn daemon_is_missing(error: &zbus::Error) -> bool {
+    use zbus::fdo;
+    let name = match error {
+        zbus::Error::MethodError(name, _, _) => name.as_str(),
+        zbus::Error::FDO(e) => {
+            return matches!(
+                **e,
+                fdo::Error::ServiceUnknown(_)
+                    | fdo::Error::NameHasNoOwner(_)
+                    | fdo::Error::UnknownMethod(_)
+                    | fdo::Error::NoReply(_)
+            )
+        }
+        zbus::Error::InputOutput(_) => return true,
+        _ => return false,
+    };
+    [
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "org.freedesktop.DBus.Error.NoReply",
+    ]
+    .contains(&name)
+}
+
+/// Let the daemon do it, or do it ourselves when there is no daemon.
+async fn via_daemon<T, C, F>(
+    call: C,
+    direct: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    C: FnOnce(LogiLinuxDaemonProxy<'static>) -> F,
+    F: Future<Output = zbus::Result<T>>,
+{
+    if let Ok(conn) = zbus::Connection::session().await {
+        if let Ok(proxy) = LogiLinuxDaemonProxy::new(&conn).await {
+            match call(proxy).await {
+                Err(e) if daemon_is_missing(&e) => {}
+                result => return result.map_err(|e| e.to_string()),
+            }
+        }
+    }
+    blocking(direct).await
+}
+
+async fn load_dashboard(rescan: bool) -> Result<DashboardPayload, String> {
+    let (daemon_connected, devices, conflicts, light) = via_daemon(
+        |daemon| async move {
+            let devices = if rescan {
+                daemon.refresh().await?
+            } else {
+                daemon.list_devices().await?
+            };
+            let conflicts = daemon.get_conflicts().await?;
+            // Not worth failing for: a daemon from before this existed does not have it
+            let light = daemon.get_light_readings().await.unwrap_or_default();
+            Ok((true, devices, conflicts, light))
+        },
+        || Ok((false, direct_scan_devices(), direct_scan_conflicts(), Vec::new())),
+    )
+    .await?;
+    let inaccessible = blocking(|| Ok(devices::inaccessible_devices())).await?;
+
+    Ok(DashboardPayload {
+        daemon_connected,
+        devices,
+        conflicts,
+        inaccessible,
+        light: light
+            .into_iter()
+            .map(|(device_id, lux, seconds_ago)| LightReading {
+                device_id,
+                lux,
+                seconds_ago,
+            })
+            .collect(),
+    })
 }
 
 #[tauri::command]
 async fn get_dashboard_state() -> Result<DashboardPayload, String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if let (Ok(devices), Ok(conflicts)) =
-            (proxy.list_devices().await, proxy.get_conflicts().await)
-        {
-            return Ok(DashboardPayload {
-                daemon_connected: true,
-                devices,
-                conflicts,
-            });
-        }
-    }
-
-    let devices = tokio::task::spawn_blocking(direct_scan_devices)
-        .await
-        .map_err(|e| e.to_string())?;
-    let conflicts = tokio::task::spawn_blocking(direct_scan_conflicts)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(DashboardPayload {
-        daemon_connected: false,
-        devices,
-        conflicts,
-    })
+    load_dashboard(false).await
 }
 
 #[tauri::command]
 async fn refresh_dashboard() -> Result<DashboardPayload, String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if let (Ok(devices), Ok(conflicts)) =
-            (proxy.refresh().await, proxy.get_conflicts().await)
-        {
-            return Ok(DashboardPayload {
-                daemon_connected: true,
-                devices,
-                conflicts,
-            });
-        }
-    }
-
-    let devices = tokio::task::spawn_blocking(direct_scan_devices)
-        .await
-        .map_err(|e| e.to_string())?;
-    let conflicts = tokio::task::spawn_blocking(direct_scan_conflicts)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(DashboardPayload {
-        daemon_connected: false,
-        devices,
-        conflicts,
-    })
+    load_dashboard(true).await
 }
 
 #[tauri::command]
 async fn get_device_settings(device_id: String) -> Result<DeviceSettingsSnapshot, String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if let Ok(json) = proxy.get_device_settings(&device_id).await {
-            if let Ok(parsed) = serde_json::from_str::<DeviceSettingsSnapshot>(&json) {
-                return Ok(parsed);
-            }
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, _| {
-            Ok(client.read_device_settings(idx, feats))
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let id = device_id.clone();
+    let json = via_daemon(
+        |daemon| async move { daemon.get_device_settings(&id).await },
+        move || {
+            let settings = devices::read_settings(&device_id)?;
+            serde_json::to_string(&settings).map_err(|e| e.to_string())
+        },
+    )
+    .await?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn get_device_controls(
-    device_id: String,
-) -> Result<Vec<logilinux_hidpp::settings::ControlInfo>, String> {
-    tokio::task::spawn_blocking(move || {
-        let (path, idx) = parse_device_id(&device_id)?;
-        let endpoints = discover_hidraw_devices().map_err(|e| e.to_string())?;
-        let ep = endpoints
-            .into_iter()
-            .find(|e| e.path == path)
-            .ok_or_else(|| format!("Device {path} not found"))?;
-        let transport = HidrawTransport::open(ep).map_err(|e| e.to_string())?;
-        let client = HidppClient::new(&transport).with_timeout(Duration::from_millis(1500));
-        let Some(reprog) = client
-            .get_feature(idx, logilinux_hidpp::features::id::REPROG_CONTROLS_V4)
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(Vec::new());
-        };
-        client
-            .get_reprog_controls(idx, &[reprog])
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn get_device_controls(device_id: String) -> Result<Vec<ControlInfo>, String> {
+    blocking(move || devices::read_controls(&device_id)).await
 }
 
 #[tauri::command]
 async fn set_dpi(device_id: String, dpi: u16) -> Result<(), String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_dpi(&device_id, dpi).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client.set_dpi(idx, feats, dpi).map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.dpi = Some(dpi);
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_dpi(&id, dpi).await },
+        move || devices::set_dpi(&device_id, dpi),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn set_smart_shift(device_id: String, ratchet: bool, threshold: u8) -> Result<(), String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_smart_shift(&device_id, ratchet, threshold).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client
-                .set_smart_shift(idx, feats, ratchet, threshold)
-                .map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.smart_shift_ratchet = Some(ratchet);
-            prof.default_settings.smart_shift_threshold = Some(threshold);
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_smart_shift(&id, ratchet, threshold).await },
+        move || devices::set_smart_shift(&device_id, ratchet, threshold),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn set_hires_wheel(device_id: String, hires: bool, invert: bool) -> Result<(), String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_hires_wheel(&device_id, hires, invert).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client
-                .set_hires_wheel(idx, feats, hires, invert)
-                .map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.hires_wheel = Some(hires);
-            prof.default_settings.invert_scroll = Some(invert);
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_hires_wheel(&id, hires, invert).await },
+        move || devices::set_hires_wheel(&device_id, hires, invert),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn set_thumb_wheel(device_id: String, divert: bool, invert: bool) -> Result<(), String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_thumb_wheel(&device_id, divert, invert).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client
-                .set_thumb_wheel(idx, feats, divert, invert)
-                .map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.invert_thumb_wheel = Some(invert);
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_thumb_wheel(&id, divert, invert).await },
+        move || devices::set_thumb_wheel(&device_id, divert, invert),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -497,105 +329,42 @@ async fn set_gesture_mappings(
     gestures: GestureMappings,
 ) -> Result<(), String> {
     let json = serde_json::to_string(&gestures).map_err(|e| e.to_string())?;
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_gesture_mappings(&device_id, &json).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    let any_active = gestures.tap.is_some()
-        || gestures.up.is_some()
-        || gestures.down.is_some()
-        || gestures.left.is_some()
-        || gestures.right.is_some();
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client
-                .set_control_divert_ex(idx, feats, 195, any_active, any_active)
-                .map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.gestures = gestures;
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_gesture_mappings(&id, &json).await },
+        move || devices::set_gesture_mappings(&device_id, gestures),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn set_fn_inversion(device_id: String, inverted: bool) -> Result<(), String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_fn_inversion(&device_id, inverted).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client
-                .set_fn_inversion(idx, feats, inverted)
-                .map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.fn_inverted = Some(inverted);
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_fn_inversion(&id, inverted).await },
+        move || devices::set_fn_inversion(&device_id, inverted),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn set_os_platform(device_id: String, platform_idx: u8) -> Result<(), String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_os_platform(&device_id, platform_idx).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client
-                .set_os_platform(idx, feats, platform_idx)
-                .map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.os_platform = Some(platform_idx);
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_os_platform(&id, platform_idx).await },
+        move || devices::set_os_platform(&device_id, platform_idx),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn set_current_host(device_id: String, host_idx: u8) -> Result<(), String> {
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_current_host(&device_id, host_idx).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, _| {
-            client
-                .set_current_host(idx, feats, host_idx)
-                .map_err(|e| e.to_string())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_current_host(&id, host_idx).await },
+        move || devices::set_current_host(&device_id, host_idx),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -605,37 +374,18 @@ async fn set_control_remap(
     action: RemapAction,
 ) -> Result<(), String> {
     let json = serde_json::to_string(&action).map_err(|e| e.to_string())?;
-    if let Some(proxy) = try_daemon_proxy().await {
-        if proxy.set_control_remap(&device_id, cid, &json).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    let divert = !matches!(action, RemapAction::Default);
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            client
-                .set_control_divert(idx, feats, cid, divert)
-                .map_err(|e| e.to_string())?;
-            let mut prof = load_profile(name).unwrap_or(DeviceProfile {
-                device_name: name.to_string(),
-                ..Default::default()
-            });
-            prof.default_settings.remaps.insert(cid, action);
-            let _ = save_profile(&prof);
-            Ok(())
-        })
-    })
+    let id = device_id.clone();
+    via_daemon(
+        |daemon| async move { daemon.set_control_remap(&id, cid, &json).await },
+        move || devices::set_control_remap(&device_id, cid, action),
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn get_device_profile(device_name: String) -> Result<DeviceProfile, String> {
-    Ok(load_profile(&device_name).unwrap_or(DeviceProfile {
-        device_name,
-        ..Default::default()
-    }))
+    let profile = read_profile(&device_name).map_err(|e| e.to_string())?;
+    Ok(profile.unwrap_or_else(|| DeviceProfile::blank(&device_name)))
 }
 
 #[tauri::command]
@@ -645,152 +395,105 @@ async fn add_app_rule(
     dpi: Option<u16>,
     fn_inverted: Option<bool>,
 ) -> Result<DeviceProfile, String> {
-    let mut prof = load_profile(&device_name).unwrap_or(DeviceProfile {
-        device_name,
-        ..Default::default()
-    });
-    prof.app_rules.retain(|r| r.app_match != app_match);
-    prof.app_rules.push(AppProfileRule {
-        app_match,
-        settings: ProfileSettings {
-            dpi,
-            fn_inverted,
-            ..Default::default()
-        },
-    });
-    save_profile(&prof).map_err(|e| e.to_string())?;
-    Ok(prof)
+    update_profile(&device_name, |p| {
+        p.app_rules.retain(|r| r.app_match != app_match);
+        p.app_rules.push(AppProfileRule {
+            app_match,
+            settings: ProfileSettings {
+                dpi,
+                fn_inverted,
+                ..Default::default()
+            },
+        });
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn remove_app_rule(device_name: String, app_match: String) -> Result<DeviceProfile, String> {
-    let mut prof = load_profile(&device_name).unwrap_or(DeviceProfile {
-        device_name,
-        ..Default::default()
-    });
-    prof.app_rules.retain(|r| r.app_match != app_match);
-    save_profile(&prof).map_err(|e| e.to_string())?;
-    Ok(prof)
+    update_profile(&device_name, |p| {
+        p.app_rules.retain(|r| r.app_match != app_match);
+    })
+    .map_err(|e| e.to_string())
 }
 
-fn backup_file_path(device_name: &str) -> std::path::PathBuf {
-    let slug: String = device_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
+#[derive(Serialize)]
+struct BatteryHistory {
+    points: Vec<BatteryPoint>,
+    trend: Option<Trend>,
+}
+
+#[tauri::command]
+async fn battery_history(
+    device_id: String,
+    device_name: String,
+    days: u64,
+) -> Result<BatteryHistory, String> {
+    blocking(move || {
+        let (path, _) = devices::parse_device_id(&device_id)?;
+        // Devices behind a receiver share its address, so that cannot tell them apart
+        let uniq = discover_hidraw_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|ep| ep.path == path && !ep.is_receiver)
+            .map(|ep| ep.uniq)
+            .unwrap_or_default();
+        let all = history::read(&device_name, &uniq);
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        Ok(BatteryHistory {
+            points: history::for_graph(&all, now, days),
+            trend: history::trend(&all, now),
         })
-        .collect();
-    profiles_dir()
-        .parent()
-        .unwrap_or(&profiles_dir())
-        .join("backups")
-        .join(format!("{slug}.backup.json"))
+    })
+    .await
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DeviceBackup {
-    settings: DeviceSettingsSnapshot,
-    profile: Option<DeviceProfile>,
+#[tauri::command]
+async fn list_apps() -> Result<Vec<apps::InstalledApp>, String> {
+    blocking(|| Ok(apps::installed_apps())).await
+}
+
+#[tauri::command]
+async fn app_detection() -> &'static str {
+    apps::detection().await
+}
+
+#[tauri::command]
+async fn enable_app_detection() -> Result<&'static str, String> {
+    blocking(apps::enable_extension).await?;
+    Ok(apps::detection().await)
 }
 
 #[tauri::command]
 async fn backup_device_config(device_id: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            let mut snap = client.read_device_settings(idx, feats);
-            snap.controls = client.get_reprog_controls(idx, feats).unwrap_or_default();
-            let backup = DeviceBackup {
-                settings: snap,
-                profile: load_profile(name),
-            };
-            let path = backup_file_path(name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let json = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
-            std::fs::write(&path, json).map_err(|e| e.to_string())?;
-            Ok(path.display().to_string())
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    blocking(move || devices::backup(&device_id).map(|path| path.display().to_string())).await
 }
 
 #[tauri::command]
-async fn restore_device_backup(device_id: String, device_name: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        with_direct_client(&device_id, |client, idx, feats, name| {
-            let path = backup_file_path(&device_name);
-            let mut restored_profile: Option<DeviceProfile> = None;
+async fn restore_device_backup(device_id: String) -> Result<(), String> {
+    blocking(move || devices::restore(&device_id)).await
+}
 
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                let (snap_opt, prof_opt) =
-                    if let Ok(full) = serde_json::from_str::<DeviceBackup>(&raw) {
-                        (Some(full.settings), full.profile)
-                    } else if let Ok(legacy) = serde_json::from_str::<DeviceSettingsSnapshot>(&raw)
-                    {
-                        (Some(legacy), None)
-                    } else {
-                        (None, None)
-                    };
-
-                if let Some(snap) = snap_opt {
-                    if let Some(dpi) = snap.dpi {
-                        let _ = client.set_dpi(idx, feats, dpi.current);
-                    }
-                    if let Some(ss) = snap.smart_shift {
-                        let _ = client.set_smart_shift(idx, feats, ss.ratchet_mode, ss.auto_disengage);
-                    }
-                    if let Some(hw) = snap.hires_wheel {
-                        let _ = client.set_hires_wheel(idx, feats, hw.hires, hw.invert);
-                    }
-                    if let Some(tw) = snap.thumb_wheel {
-                        let _ = client.set_thumb_wheel(idx, feats, false, tw.invert);
-                    }
-                    if let Some(inv) = snap.fn_inverted {
-                        let _ = client.set_fn_inversion(idx, feats, inv);
-                    }
-                    if let Some(os) = snap.os_platform {
-                        let _ = client.set_os_platform(idx, feats, os);
-                    }
-                    for c in &snap.controls {
-                        if (c.flags & 0x20) != 0 {
-                            let _ = client.set_control_divert_ex(idx, feats, c.cid, c.diverted, false);
-                        }
-                    }
-                }
-                restored_profile = prof_opt;
-            }
-
-            if let Some(prof) = restored_profile {
-                let _ = save_profile(&prof);
-                client.apply_saved_profile(idx, feats, name);
-            } else {
-                if let Ok(ctrls) = client.get_reprog_controls(idx, feats) {
-                    for c in ctrls {
-                        if (c.flags & 0x20) != 0 {
-                            let _ = client.set_control_divert_ex(idx, feats, c.cid, false, false);
-                        }
-                    }
-                }
-                let clean = DeviceProfile {
-                    device_name: name.to_string(),
-                    ..Default::default()
-                };
-                let _ = save_profile(&clean);
-            }
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+/// Tell the window right away when the daemon reports a change. Also works when the daemon starts
+/// or restarts later.
+async fn forward_device_changes(app: AppHandle) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let daemon = LogiLinuxDaemonProxy::new(&conn).await?;
+    let mut changes = daemon.receive_devices_changed().await?;
+    while changes.next().await.is_some() {
+        let _ = app.emit("devices-changed", ());
+    }
+    Ok(())
 }
 
 fn main() {
+    if tauri::async_runtime::block_on(single_instance::show_running_app()) {
+        return;
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "Show / Hide LogiLinux", true, None::<&str>)?;
@@ -806,8 +509,7 @@ fn main() {
                             if win.is_visible().unwrap_or(false) {
                                 let _ = win.hide();
                             } else {
-                                let _ = win.show();
-                                let _ = win.set_focus();
+                                single_instance::show_window(app);
                             }
                         }
                     }
@@ -821,6 +523,20 @@ fn main() {
                 tray_builder = tray_builder.icon(icon);
             }
             let _tray = tray_builder.build(app)?;
+
+            match tauri::async_runtime::block_on(single_instance::listen(app.handle().clone())) {
+                Ok(connection) => {
+                    app.manage(connection);
+                }
+                Err(e) => eprintln!("a second copy can be started: {e}"),
+            }
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = forward_device_changes(handle).await {
+                    eprintln!("no live updates from the daemon: {e}");
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -846,6 +562,10 @@ fn main() {
             get_device_profile,
             add_app_rule,
             remove_app_rule,
+            battery_history,
+            list_apps,
+            app_detection,
+            enable_app_detection,
             backup_device_config,
             restore_device_backup
         ])

@@ -58,11 +58,14 @@ pub enum HidppError {
         source: std::io::Error,
     },
 
-    #[error("Permission denied opening {path}. Install the udev rules (udev/99-logilinux.rules) or run with appropriate group permissions.")]
+    #[error("Permission denied opening {path}. Install the udev rules (udev/70-logilinux.rules) or run with appropriate group permissions.")]
     PermissionDenied { path: String },
 
     #[error("Timed out waiting for HID++ response from device index 0x{device_idx:02X}")]
     Timeout { device_idx: u8 },
+
+    #[error("Timed out waiting for {path}: another LogiLinux process is using the device")]
+    DeviceBusy { path: String },
 
     #[error("Malformed HID++ report: {0}")]
     InvalidReport(String),
@@ -90,6 +93,23 @@ pub enum HidppError {
         min: u8,
         max: u8,
     },
+}
+
+impl HidppError {
+    /// The device was asleep, still connecting or just gone: the same request may work later.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout { .. }
+                | Self::DeviceBusy { .. }
+                | Self::Io { .. }
+                | Self::PermissionDenied { .. }
+                | Self::Protocol20 {
+                    code: Hidpp2ErrorCode::Busy,
+                    ..
+                }
+        )
+    }
 }
 
 pub type Result<T> = std::result::Result<T, HidppError>;

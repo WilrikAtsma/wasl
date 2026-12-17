@@ -3,11 +3,13 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::{HidppError, Result};
-use crate::report::{HidppReport, REPORT_ID_LONG, REPORT_ID_SHORT, SOFTWARE_ID};
+use crate::lock::FileLock;
+use crate::report::{HidppReport, REPORT_ID_LONG, REPORT_ID_SHORT};
 use crate::transport::{BusKind, HidTransport, TransportInfo};
 
 pub const LOGITECH_VID: u16 = 0x046D;
@@ -160,13 +162,27 @@ pub fn discover_hidraw_devices() -> Result<Vec<TransportInfo>> {
             continue;
         }
 
+        // `device` links to the HID device of this connection: .../0005:046D:B391.0007
+        let Some(instance) = fs::canonicalize(&dev_dir)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        else {
+            continue; // unplugged while we were looking
+        };
+
         let dev_path = PathBuf::from("/dev").join(&*name_str);
         found.push(TransportInfo {
             path: dev_path.display().to_string(),
+            instance,
             vendor_id: vid,
             product_id: pid,
             bus,
             hid_name,
+            uniq: uevent
+                .lines()
+                .find_map(|line| line.strip_prefix("HID_UNIQ="))
+                .unwrap_or_default()
+                .to_string(),
             supports_short: caps.supports_short,
             supports_long: caps.supports_long,
             is_receiver: bus == BusKind::Usb && RECEIVER_PIDS.contains(&pid),
@@ -175,6 +191,16 @@ pub fn discover_hidraw_devices() -> Result<Vec<TransportInfo>> {
 
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// Software ID for the next request, rotating through 2..=15 so a late reply to an earlier request
+/// is not mistaken for ours. 0 marks device notifications and 1 belongs to the kernel driver.
+fn next_software_id() -> u8 {
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    let n = NEXT
+        .get_or_init(|| AtomicU32::new(std::process::id()))
+        .fetch_add(1, Ordering::Relaxed);
+    2 + (n % 14) as u8
 }
 
 /// Live Linux `/dev/hidraw*` transport.
@@ -216,7 +242,19 @@ impl HidTransport for HidrawTransport {
     }
 
     fn request(&self, req: &HidppReport, timeout: Duration) -> Result<HidppReport> {
-        let mut file = self.file.lock().unwrap();
+        let guard = self.file.lock().unwrap();
+        let mut file: &File = &guard;
+
+        // Every process that opens the device sees every reply, so allow one request at a time.
+        let _lock = FileLock::acquire(file, timeout + Duration::from_secs(2)).ok_or_else(|| {
+            HidppError::DeviceBusy {
+                path: self.info.path.clone(),
+            }
+        })?;
+
+        let mut req = req.clone();
+        req.sw_id = next_software_id();
+        let func_sw = (req.function_id << 4) | req.sw_id;
         let bytes = req.to_bytes();
 
         // Drain any stale queued notifications/responses before sending our request.
@@ -283,20 +321,15 @@ impl HidTransport for HidrawTransport {
                 continue;
             }
 
-            // Match our software ID on normal responses, or matching offending feature+sw_id on errors.
-            if resp.feature_idx == 0xFF && resp.params.len() >= 2 {
+            // Errors (HID++ 2.0: 0xFF, 1.0: 0x8F) echo the feature index and function/software ID.
+            if resp.feature_idx == 0xFF || resp.feature_idx == 0x8F {
                 let offending_feat = (resp.function_id << 4) | resp.sw_id;
-                let offending_sw = resp.params[0] & 0x0F;
-                if offending_feat == req.feature_idx && offending_sw == SOFTWARE_ID {
+                if offending_feat == req.feature_idx && resp.params.first() == Some(&func_sw) {
                     resp.check_error()?;
                 }
                 continue;
             }
-            if resp.feature_idx == 0x8F {
-                resp.check_error()?;
-                continue;
-            }
-            if resp.sw_id == SOFTWARE_ID
+            if resp.sw_id == req.sw_id
                 && resp.feature_idx == req.feature_idx
                 && resp.function_id == req.function_id
             {
@@ -325,6 +358,13 @@ mod tests {
         assert!(caps.has_hidpp_usage_page);
         assert!(caps.supports_short);
         assert!(caps.supports_long);
+    }
+
+    #[test]
+    fn software_ids_rotate_and_avoid_reserved_values() {
+        let ids: Vec<u8> = (0..28).map(|_| next_software_id()).collect();
+        assert!(ids.iter().all(|id| (2..=15).contains(id)));
+        assert!(ids.windows(2).all(|w| w[0] != w[1]));
     }
 
     #[test]

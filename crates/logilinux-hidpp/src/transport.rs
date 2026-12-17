@@ -25,10 +25,15 @@ impl std::fmt::Display for BusKind {
 #[derive(Debug, Clone)]
 pub struct TransportInfo {
     pub path: String,
+    /// Kernel name of this connection (e.g. `0005:046D:B391.0007`). `/dev/hidrawN` numbers are
+    /// reused, but this changes on every (re)connect, so use it to key anything that is cached.
+    pub instance: String,
     pub vendor_id: u16,
     pub product_id: u16,
     pub bus: BusKind,
     pub hid_name: String,
+    /// Serial number or Bluetooth address, empty if the kernel does not know it.
+    pub uniq: String,
     pub supports_short: bool,
     pub supports_long: bool,
     pub is_receiver: bool,

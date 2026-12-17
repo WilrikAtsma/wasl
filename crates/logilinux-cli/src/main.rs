@@ -334,8 +334,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let ctrls = client.get_reprog_controls(device_idx, &[f])?;
                 for c in ctrls {
                     println!(
-                        "idx={} cid={} (0x{:04X}) task={} flags=0x{:02X} diverted={}",
-                        c.index, c.cid, c.cid, c.task_id, c.flags, c.diverted
+                        "idx={} cid={} (0x{:04X}) task={} flags=0x{:02X} f_key={} diverted={}",
+                        c.index, c.cid, c.cid, c.task_id, c.flags, c.f_key, c.diverted
                     );
                 }
             }
