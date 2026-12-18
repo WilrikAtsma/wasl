@@ -11,6 +11,11 @@ on:
 permissions:
   contents: write # to create the release
 
+# A newer push to main stops the build of the older one, so an older build never ends up "Latest"
+concurrency:
+  group: deb-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
 jobs:
   deb:
     runs-on: ubuntu-latest
@@ -44,6 +49,10 @@ jobs:
             tag=$GITHUB_REF_NAME
             title="Wasl $version"
           else
+            # Main moved on while this was building: the newer build makes the release
+            if [ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]; then
+              echo "main has a newer commit; leaving the release to its build"; exit 0
+            fi
             # 0.4.0~build.12 comes after 0.3.1 and before 0.4.0 itself, so apt updates to both
             packaging/deb/set-version.sh "$deb" "$version~build.$BUILD"
             tag="v$version-build.$BUILD"
