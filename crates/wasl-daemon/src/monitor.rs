@@ -15,6 +15,7 @@ use wasl_hidpp::features::id::SOLAR_POWER;
 use wasl_hidpp::history::{self, BatteryPoint};
 use wasl_hidpp::profiles::load_profile;
 
+use crate::bluez;
 use crate::app_rules::{self, ActiveRule};
 use crate::listener::{ListenerHandle, ListenerSpec};
 use crate::generic::{self, InputDevice};
@@ -83,6 +84,7 @@ pub struct Monitor {
     /// when the connection that set them closes.
     system_bus: Option<zbus::Connection>,
     upower_failed: bool,
+    bluez_failed: bool,
     /// Why the root helper did not answer the last time, if it did not
     helper_error: Option<String>,
 }
@@ -106,6 +108,7 @@ impl Monitor {
             inputs: Vec::new(),
             system_bus,
             upower_failed: false,
+            bluez_failed: false,
             helper_error: None,
         }
     }
@@ -287,7 +290,8 @@ impl Monitor {
         Outcome { changed, retry }
     }
 
-    /// Bluetooth devices of other brands, from UPower. None when UPower cannot be reached.
+    /// Bluetooth devices of other brands: from UPower, which knows their battery best, and the
+    /// connected ones UPower does not list from BlueZ, so a device that reports no battery is found too.
     async fn read_other_batteries(&mut self) -> Vec<BatteryDevice> {
         let Some(bus) = &self.system_bus else {
             return Vec::new();
@@ -298,7 +302,7 @@ impl Monitor {
             .map(|d| d.endpoint.uniq.clone())
             .filter(|uniq| !uniq.is_empty())
             .collect();
-        match upower::battery_devices(bus, &skip).await {
+        let mut found = match upower::battery_devices(bus, &skip).await {
             Ok(found) => {
                 self.upower_failed = false;
                 found
@@ -310,7 +314,22 @@ impl Monitor {
                 self.upower_failed = true;
                 Vec::new()
             }
+        };
+        match bluez::connected_devices(bus, &skip).await {
+            Ok(connected) => {
+                self.bluez_failed = false;
+                let new: Vec<BatteryDevice> =
+                    connected.into_iter().filter(|c| !found.iter().any(|f| f.id == c.id)).collect();
+                found.extend(new);
+            }
+            Err(e) => {
+                if !self.bluez_failed {
+                    eprintln!("cannot list Bluetooth devices from BlueZ: {e}");
+                }
+                self.bluez_failed = true;
+            }
         }
+        found
     }
 
     /// Keyboards and mice of any brand, except those Wasl already handles over HID++. Remaps of a
@@ -354,7 +373,11 @@ impl Monitor {
     async fn record_batteries(&mut self) {
         let light = self.state.read().await.light.clone();
         let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
-        let others = self.others.iter().map(|d| (&d.name, Some(point_of(&d.battery, now))));
+        let others = self
+            .others
+            .iter()
+            .filter(|d| d.has_battery())
+            .map(|d| (&d.name, Some(point_of(&d.battery, now))));
         let measured: Vec<(String, Option<BatteryPoint>)> = self
             .devices
             .iter()

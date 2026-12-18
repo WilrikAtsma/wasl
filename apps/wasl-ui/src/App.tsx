@@ -713,7 +713,11 @@ export default function App() {
                           {selectedDevice.has_battery && (
                             <BatteryStatus device={selectedDevice} solar={hasSolar} t={t} />
                           )}
-                          {batteryOnly && <p className="text-[12px] text-[#86868B]">{t.batteryOnlyNote}</p>}
+                          {batteryOnly && (
+                            <p className="text-[12px] text-[#86868B]">
+                              {selectedDevice.has_battery ? t.batteryOnlyNote : t.noBatteryNote}
+                            </p>
+                          )}
                           {anyBrand && <p className="text-[12px] text-[#86868B]">{t.inputNote}</p>}
                           {hasSolar && data?.daemon_connected && (
                             <LightCheck

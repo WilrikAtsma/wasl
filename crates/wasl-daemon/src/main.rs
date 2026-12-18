@@ -1,5 +1,6 @@
 mod active_window;
 mod app_rules;
+mod bluez;
 mod generic;
 mod hotplug;
 mod listener;
@@ -114,7 +115,7 @@ impl From<&ScannedDevice> for DeviceSnapshot {
 impl DeviceSnapshot {
     /// A keyboard or mouse of any brand. Its battery, if UPower knows it, comes with it.
     fn for_input(d: &generic::InputDevice, battery: Option<&upower::BatteryDevice>) -> Self {
-        let b = battery.map(|b| &b.battery);
+        let b = battery.filter(|b| b.has_battery()).map(|b| &b.battery);
         let bus = if !d.uniq.is_empty() {
             "Bluetooth"
         } else if d.is_built_in() {
@@ -152,7 +153,7 @@ impl From<&upower::BatteryDevice> for DeviceSnapshot {
             kind: d.kind.to_string(),
             bus: "Bluetooth".into(),
             protocol: String::new(),
-            has_battery: true,
+            has_battery: d.has_battery(),
             battery_percent: d.battery.percentage.map_or(-1, i32::from),
             battery_level: d.battery.level_label.unwrap_or_default().to_string(),
             charging_status: d.battery.charging.to_string(),

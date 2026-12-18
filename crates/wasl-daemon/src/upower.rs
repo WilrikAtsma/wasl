@@ -24,6 +24,11 @@ impl BatteryDevice {
     pub fn address(&self) -> &str {
         &self.id[ID_PREFIX.len()..]
     }
+
+    /// False for a device BlueZ found that reports no battery.
+    pub fn has_battery(&self) -> bool {
+        self.battery.percentage.is_some() || self.battery.level_label.is_some()
+    }
 }
 
 /// The UPower properties this needs.
