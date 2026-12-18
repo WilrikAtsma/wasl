@@ -5,6 +5,7 @@ mod generic;
 mod hotplug;
 mod listener;
 mod monitor;
+mod ratbag;
 mod uinput;
 mod upower;
 
@@ -70,6 +71,9 @@ pub struct DaemonState {
     pub inputs: Vec<generic::InputDevice>,
     /// Why the root helper could not list them, or "" when it could
     pub input_helper_error: String,
+    /// Gaming mice ratbagd knows, by the ID the app shows them under (a keyboard-and-mouse ID when
+    /// the helper lists the same mouse)
+    pub ratbag: HashMap<String, zbus::zvariant::OwnedObjectPath>,
 }
 
 impl From<&ScannedDevice> for DeviceSnapshot {
@@ -140,6 +144,25 @@ impl DeviceSnapshot {
             features: Vec::new(),
         }
     }
+
+    /// A gaming mouse only ratbagd knows: the helper does not list it.
+    fn for_ratbag(d: &ratbag::RatbagDevice) -> Self {
+        Self {
+            id: d.id(),
+            path: String::new(),
+            device_idx: 0,
+            name: d.name.clone(),
+            kind: "Mouse".into(),
+            bus: d.bus.into(),
+            protocol: String::new(),
+            has_battery: false,
+            battery_percent: -1,
+            battery_level: String::new(),
+            charging_status: "Unknown".into(),
+            external_power: false,
+            features: Vec::new(),
+        }
+    }
 }
 
 /// A device of another brand: only its battery is known.
@@ -187,6 +210,10 @@ impl WaslDbus {
         device
             .map(|d| d.name.clone())
             .ok_or_else(|| fdo::Error::InvalidArgs(format!("no such keyboard or mouse: {device_id}")))
+    }
+
+    async fn ratbag_path(&self, device_id: &str) -> Option<zbus::zvariant::OwnedObjectPath> {
+        self.state.read().await.ratbag.get(device_id).cloned()
     }
 
     fn helper_bus(&self) -> fdo::Result<&zbus::Connection> {
@@ -359,6 +386,30 @@ impl WaslDbus {
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         Ok(code.unwrap_or(0))
+    }
+
+    /// What a gaming mouse stores in itself (DPI steps, report rate, lights), as JSON; "" when
+    /// ratbagd does not know the device.
+    async fn get_ratbag_settings(&self, device_id: String) -> fdo::Result<String> {
+        let Some(path) = self.ratbag_path(&device_id).await else {
+            return Ok(String::new());
+        };
+        let settings = ratbag::settings(self.helper_bus()?, &path.as_ref())
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("cannot read the mouse's settings: {e}")))?;
+        serde_json::to_string(&settings).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    /// Change one of them and write it to the mouse. JSON: a `ratbag::Change`.
+    async fn set_ratbag(&self, device_id: String, change_json: String) -> fdo::Result<()> {
+        let change: ratbag::Change = from_json(&change_json)?;
+        let path = self
+            .ratbag_path(&device_id)
+            .await
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("ratbagd does not know {device_id}")))?;
+        ratbag::apply(self.helper_bus()?, &path.as_ref(), &change)
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("cannot change the mouse's settings: {e}")))
     }
 
     async fn test_uinput_action(&self, action_json: String) -> fdo::Result<()> {

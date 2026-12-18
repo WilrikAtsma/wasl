@@ -19,6 +19,7 @@ use crate::bluez;
 use crate::app_rules::{self, ActiveRule};
 use crate::listener::{ListenerHandle, ListenerSpec};
 use crate::generic::{self, InputDevice};
+use crate::ratbag::{self, RatbagDevice};
 use crate::upower::{self, BatteryDevice};
 use crate::{active_window, emit_devices_changed, scan_conflicts, DaemonState, DeviceSnapshot};
 
@@ -85,6 +86,9 @@ pub struct Monitor {
     system_bus: Option<zbus::Connection>,
     upower_failed: bool,
     bluez_failed: bool,
+    /// Gaming mice ratbagd knows, except those Wasl handles over HID++
+    ratbag: Vec<RatbagDevice>,
+    ratbag_failed: bool,
     /// Why the root helper did not answer the last time, if it did not
     helper_error: Option<String>,
 }
@@ -109,6 +113,8 @@ impl Monitor {
             system_bus,
             upower_failed: false,
             bluez_failed: false,
+            ratbag: Vec::new(),
+            ratbag_failed: false,
             helper_error: None,
         }
     }
@@ -262,10 +268,23 @@ impl Monitor {
 
         self.others = self.read_other_batteries().await;
         self.inputs = self.read_inputs().await;
+        self.ratbag = self.read_ratbag().await;
         self.record_batteries().await;
 
         // A Bluetooth keyboard or mouse of another brand: one device, with its battery from UPower
         let battery_of = |d: &InputDevice| self.others.iter().find(|o| !d.uniq.is_empty() && o.address() == d.uniq);
+        // A gaming mouse ratbagd knows and the helper lists: one device, with its settings from ratbagd
+        let ids = generic::usb_ids();
+        let ratbag_of =
+            |d: &InputDevice| ids.get(&d.id).and_then(|id| self.ratbag.iter().find(|r| (r.vendor, r.product) == *id));
+        let mut ratbag_ids: HashMap<String, zbus::zvariant::OwnedObjectPath> = self
+            .inputs
+            .iter()
+            .filter_map(|d| Some((d.id.clone(), ratbag_of(d)?.path.clone())))
+            .collect();
+        let ratbag_only: Vec<&RatbagDevice> =
+            self.ratbag.iter().filter(|r| !ratbag_ids.values().any(|p| *p == r.path)).collect();
+        ratbag_ids.extend(ratbag_only.iter().map(|r| (r.id(), r.path.clone())));
         let snapshots: Vec<DeviceSnapshot> = self
             .devices
             .iter()
@@ -277,6 +296,7 @@ impl Monitor {
                     .filter(|o| !self.inputs.iter().any(|d| d.uniq == o.address()))
                     .map(Into::into),
             )
+            .chain(ratbag_only.iter().map(|r| DeviceSnapshot::for_ratbag(r)))
             .collect();
         let mut state = self.state.write().await;
         let changed = state.devices != snapshots;
@@ -286,6 +306,7 @@ impl Monitor {
         state.devices = snapshots;
         state.inputs = self.inputs.clone();
         state.input_helper_error = self.helper_error.clone().unwrap_or_default();
+        state.ratbag = ratbag_ids;
         state.conflicts = conflicts;
         Outcome { changed, retry }
     }
@@ -330,6 +351,33 @@ impl Monitor {
             }
         }
         found
+    }
+
+    /// Gaming mice ratbagd knows, except Logitech ones Wasl already handles over HID++. Nothing
+    /// when ratbagd is not installed.
+    async fn read_ratbag(&mut self) -> Vec<RatbagDevice> {
+        let Some(bus) = &self.system_bus else {
+            return Vec::new();
+        };
+        match ratbag::devices(bus).await {
+            Ok(found) => {
+                self.ratbag_failed = false;
+                let hidpp = |r: &RatbagDevice| {
+                    r.vendor == 0x046d
+                        && self.devices.iter().any(|d| {
+                            d.endpoint.product_id == r.product || r.name.contains(&d.meta.name) || d.meta.name.contains(&r.name)
+                        })
+                };
+                found.into_iter().filter(|r| !hidpp(r)).collect()
+            }
+            Err(e) => {
+                if !self.ratbag_failed {
+                    eprintln!("no gaming mouse settings: ratbagd is not available ({e})");
+                }
+                self.ratbag_failed = true;
+                Vec::new()
+            }
+        }
     }
 
     /// Keyboards and mice of any brand, except those Wasl already handles over HID++. Remaps of a

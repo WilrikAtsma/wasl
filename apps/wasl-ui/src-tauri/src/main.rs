@@ -102,6 +102,8 @@ trait WaslDaemon {
     async fn get_input_profile(&self, device_id: &str) -> zbus::Result<String>;
     async fn set_input_remap(&self, device_id: &str, code: u16, action_json: &str) -> zbus::Result<()>;
     async fn capture_input_key(&self, device_id: &str) -> zbus::Result<u16>;
+    async fn get_ratbag_settings(&self, device_id: &str) -> zbus::Result<String>;
+    async fn set_ratbag(&self, device_id: &str, change_json: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn devices_changed(&self) -> zbus::Result<()>;
 }
@@ -417,6 +419,22 @@ async fn set_input_remap(device_id: String, code: u16, action: RemapAction) -> R
     daemon().await?.set_input_remap(&device_id, code, &json).await.map_err(|e| e.to_string())
 }
 
+/// What a gaming mouse stores in itself (DPI steps, report rate, lights); None when ratbagd does not
+/// know it.
+#[tauri::command]
+async fn get_ratbag_settings(device_id: String) -> Result<Option<serde_json::Value>, String> {
+    let json = daemon().await?.get_ratbag_settings(&device_id).await.map_err(|e| e.to_string())?;
+    if json.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&json).map(Some).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_ratbag(device_id: String, change: serde_json::Value) -> Result<(), String> {
+    daemon().await?.set_ratbag(&device_id, &change.to_string()).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn capture_input_key(device_id: String) -> Result<u16, String> {
     daemon().await?.capture_input_key(&device_id).await.map_err(|e| e.to_string())
@@ -614,6 +632,8 @@ fn main() {
             set_current_host,
             set_control_remap,
             get_input_profile,
+            get_ratbag_settings,
+            set_ratbag,
             set_input_remap,
             capture_input_key,
             get_device_profile,

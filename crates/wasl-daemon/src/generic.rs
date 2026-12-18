@@ -1,7 +1,7 @@
 //! Keyboards and mice of any brand, through the root helper `wasl-input` on the system bus.
 //! Wasl keeps their remaps here, per user; the helper only applies them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -121,6 +121,28 @@ pub async fn apply(bus: &Connection, device_id: &str, profile: &InputProfile) ->
 }
 
 /// The next key pressed on a device, or `None` after 15 seconds without one.
+/// Vendor and product of each keyboard and mouse node, under the helper's ID for it. From sysfs, so
+/// a mouse can be matched with what ratbagd knows of it.
+pub fn usb_ids() -> HashMap<String, (u16, u16)> {
+    let Ok(dir) = std::fs::read_dir("/sys/class/input") else {
+        return HashMap::new();
+    };
+    dir.flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("input"))
+        .filter_map(|entry| {
+            let node = entry.path();
+            let read = |file: &str| std::fs::read_to_string(node.join(file)).map(|s| s.trim().to_string()).unwrap_or_default();
+            let name = read("name");
+            let vendor = u16::from_str_radix(&read("id/vendor"), 16).ok()?;
+            let product = u16::from_str_radix(&read("id/product"), 16).ok()?;
+            let (uniq, phys) = (read("uniq"), read("phys"));
+            // The same ID as the helper gives it (wasl-input devices::id_of)
+            let place = if uniq.is_empty() { phys } else { uniq };
+            Some((format!("{ID_PREFIX}{place}:{name}"), (vendor, product)))
+        })
+        .collect()
+}
+
 pub async fn capture(bus: &Connection, device_id: &str) -> zbus::Result<Option<u16>> {
     let code: u16 = helper(bus).await?.call("CaptureKey", &(device_id,)).await?;
     Ok((code != 0).then_some(code))

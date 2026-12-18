@@ -19,8 +19,11 @@ export const isBatteryOnly = (d: DeviceView) => d.id.startsWith("bluetooth:");
 /** A keyboard or mouse of any brand: keys and buttons can be remapped, through the root helper. */
 export const isInputDevice = (d: DeviceView) => d.id.startsWith("input:");
 
-/** Not a Logitech HID++ device: no settings, controls or backup to read from it. */
-export const isOtherBrand = (d: DeviceView) => isBatteryOnly(d) || isInputDevice(d);
+/** A gaming mouse only ratbagd knows: its own settings, but no keys to remap. */
+export const isRatbagDevice = (d: DeviceView) => d.id.startsWith("ratbag:");
+
+/** Not a Logitech HID++ device: no HID++ settings, controls or backup to read from it. */
+export const isOtherBrand = (d: DeviceView) => isBatteryOnly(d) || isInputDevice(d) || isRatbagDevice(d);
 
 /** The name to show: a laptop keyboard calls itself "AT Translated Set 2 keyboard". */
 export const shownName = (d: DeviceView, t: Texts) =>

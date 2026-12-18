@@ -50,7 +50,8 @@
         "conflicts": ["logi-linux"],
         "replaces": ["logi-linux"],
         "recommends": [
-          "x11-utils"
+          "x11-utils",
+          "ratbagd"
         ],
         "files": {
           "/usr/bin/wasld": "../../../target/release/wasld",

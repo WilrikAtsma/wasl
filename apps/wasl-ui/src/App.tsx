@@ -26,7 +26,7 @@ import type {
 } from "./types";
 import { DeviceIllustration } from "./components/DeviceIllustration";
 import { ActionMenu, sameAction, type ActionOption } from "./components/ActionMenu";
-import { BatteryStatus, batteryText, isBatteryCritical, isBatteryOnly, isInputDevice, isOtherBrand, shownName } from "./components/Battery";
+import { BatteryStatus, batteryText, isBatteryCritical, isBatteryOnly, isInputDevice, isOtherBrand, isRatbagDevice, shownName } from "./components/Battery";
 import { GenericButtons } from "./components/GenericButtons";
 import { DeviceIcon } from "./components/DeviceIcon";
 import { BatteryHistory } from "./components/BatteryHistory";
@@ -35,6 +35,7 @@ import { LightCheck, type Measured } from "./components/LightCheck";
 import { KeyCap } from "./components/KeySymbol";
 import { PerAppRules } from "./components/PerAppRules";
 import { SettingsPanel, TryThis } from "./components/SettingsPanel";
+import { RatbagPanel } from "./components/RatbagPanel";
 import { controlName, GESTURE_BUTTON_CID, isRemappable } from "./controls";
 import { AI_ASSISTANTS, AI_KEY_CIDS, openUrl } from "./aiAssistants";
 import { TRANSLATIONS, type Lang } from "./i18n";
@@ -240,10 +241,13 @@ export default function App() {
   // Other brands: an overview, a battery history and, for keyboards and mice, their keys
   const batteryOnly = selectedDevice !== null && isBatteryOnly(selectedDevice);
   const anyBrand = selectedDevice !== null && isInputDevice(selectedDevice);
-  const otherBrand = batteryOnly || anyBrand;
+  // A gaming mouse only ratbagd knows: its own settings, no keys to remap
+  const ratbagOnly = selectedDevice !== null && isRatbagDevice(selectedDevice);
+  const otherBrand = batteryOnly || anyBrand || ratbagOnly;
+  const noButtons = batteryOnly || ratbagOnly;
   useEffect(() => {
-    if ((batteryOnly && tab === "buttons") || (otherBrand && tab === "diagnostics")) setTab("settings");
-  }, [batteryOnly, otherBrand, tab]);
+    if ((noButtons && tab === "buttons") || (otherBrand && tab === "diagnostics")) setTab("settings");
+  }, [noButtons, otherBrand, tab]);
 
   useEffect(() => {
     if (!selectedDevice || isOtherBrand(selectedDevice)) return;
@@ -562,7 +566,7 @@ export default function App() {
                     >
                       {t.overview}
                     </button>
-                    {!batteryOnly && (
+                    {!noButtons && (
                     <button
                       onClick={() => setTab("buttons")}
                       className={`px-3.5 py-1 rounded-[7px] text-[12.5px] font-medium transition cursor-pointer ${
@@ -732,6 +736,16 @@ export default function App() {
                         </div>
                       </div>
                     </section>
+
+                    {(anyBrand || ratbagOnly) && (
+                      <RatbagPanel
+                        key={selectedDevice.id}
+                        deviceId={selectedDevice.id}
+                        saving={saving}
+                        t={t}
+                        write={(action) => void runWrite(action)}
+                      />
+                    )}
 
                     {settings && (
                       <>

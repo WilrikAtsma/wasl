@@ -119,6 +119,34 @@ export interface AppProfileRule {
   };
 }
 
+/** What a gaming mouse stores in itself, read through ratbagd. */
+export interface RatbagSettings {
+  /** The DPI steps the mouse switches between with its DPI button */
+  resolutions: { index: number; dpi: number; active: boolean; disabled: boolean }[];
+  /** The values a step may have; empty: the steps cannot be changed */
+  dpi_choices: number[];
+  report_rate: number | null;
+  report_rates: number[];
+  leds: RatbagLed[];
+}
+
+export interface RatbagLed {
+  index: number;
+  /** 0 off, 1 on, 2 colour cycle, 3 breathing */
+  mode: number;
+  modes: number[];
+  color: [number, number, number];
+  /** 0 one colour only, 1 8 bits per colour, 2 1 bit per colour */
+  color_depth: number;
+  brightness: number;
+}
+
+export type RatbagChange =
+  | { type: "dpi"; resolution: number; dpi: number }
+  | { type: "active_resolution"; resolution: number }
+  | { type: "report_rate"; hz: number }
+  | { type: "led"; led: number; mode: number; color: [number, number, number]; brightness: number };
+
 export interface DeviceProfile {
   device_name: string;
   default_settings: {

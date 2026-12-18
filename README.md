@@ -43,7 +43,8 @@ The app also works without the daemon, but then remapped buttons, gestures and a
 
 **Other brands:**
 - **Keyboards and mice of any brand**, also your laptop's: remap their keys and buttons to a shortcut or a command. A small root helper (`wasl-input`) does this; your other programs still cannot read what you type. See [docs/ROADMAP.md](docs/ROADMAP.md).
-- **Bluetooth devices that report their battery** (headsets, mice, keyboards, phones): battery and its history, read from UPower.
+- **Gaming mice** (SteelSeries, Roccat, ASUS, Glorious and more): DPI steps, report rate and lights, through libratbag's `ratbagd`, which the package installs.
+- **Every connected Bluetooth device** (headsets, mice, keyboards, phones), with its battery and history when it reports one.
 
 ## Per-app rules
 
