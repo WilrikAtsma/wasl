@@ -71,6 +71,10 @@ pub fn translate_frame(remaps: &Remaps, frame: &[(u16, u16, i32)]) -> Vec<Out> {
 
 /// Parse remaps as `wasld` sends them: `{"58": {"type": "keys", "codes": [29, 46]}}`.
 pub fn parse(json: &str) -> Result<Remaps, String> {
+    // "" clears, like "{}"
+    if json.trim().is_empty() {
+        return Ok(Remaps::new());
+    }
     let raw: HashMap<String, Action> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     raw.into_iter()
         .map(|(code, action)| Ok((code.parse::<u16>().map_err(|_| format!("not a key code: {code}"))?, action)))
@@ -80,6 +84,13 @@ pub fn parse(json: &str) -> Result<Remaps, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_clears() {
+        assert!(parse("").unwrap().is_empty());
+        assert!(parse("{}").unwrap().is_empty());
+        assert!(parse("{").is_err());
+    }
 
     const KEY_CAPSLOCK: u16 = 58;
     const KEY_LEFTCTRL: u16 = 29;
