@@ -1,4 +1,5 @@
-# Builds the .deb on every push to main. A version tag (v0.3.0) also publishes it as a release.
+# Builds the .deb on every push to main and publishes it as a release of its own (v0.4.0-build.12),
+# so the link in the README always gives the newest build. A version tag (v0.4.0) makes the release of that version.
 name: Build .deb
 
 on:
@@ -29,19 +30,34 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ github.run_number }}
         run: |
           version=$(grep -m1 '"version"' apps/wasl-ui/src-tauri/tauri.conf.json | cut -d'"' -f4)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match version $version in tauri.conf.json"; exit 1
+          deb=$(ls target/deb/*.deb)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match version $version in tauri.conf.json"; exit 1
+            fi
+            tag=$GITHUB_REF_NAME
+            title="Wasl $version"
+          else
+            # 0.4.0~build.12 comes after 0.3.1 and before 0.4.0 itself, so apt updates to both
+            packaging/deb/set-version.sh "$deb" "$version~build.$BUILD"
+            tag="v$version-build.$BUILD"
+            title="Wasl $version build $BUILD"
           fi
           # A name without the version, so .../releases/latest/download/wasl_amd64.deb always works
-          cp target/deb/*.deb wasl_amd64.deb
+          cp "$deb" wasl_amd64.deb
           # Also when the release was already made by hand on GitHub
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" wasl_amd64.deb --clobber
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" wasl_amd64.deb --clobber
           else
-            gh release create "$GITHUB_REF_NAME" wasl_amd64.deb --title "Wasl $version" --generate-notes
+            gh release create "$tag" wasl_amd64.deb --target "$GITHUB_SHA" --title "$title" --generate-notes --latest
           fi
+          # Keep the 5 newest builds: older ones only fill the list. Releases of a version stay.
+          gh release list --limit 200 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | test("-build\\.[0-9]+$"))] | sort_by(.createdAt) | reverse | .[5:] | .[].tagName' |
+            while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
