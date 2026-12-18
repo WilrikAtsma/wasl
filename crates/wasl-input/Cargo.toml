@@ -1,0 +1,19 @@
+[package]
+name = "wasl-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wasl root helper: remaps keys and buttons of any keyboard or mouse"
+
+[[bin]]
+name = "wasl-input"
+path = "src/main.rs"
+
+[dependencies]
+evdev = "0.13"
+futures-util = { version = "0.3", default-features = false }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

@@ -75,6 +75,12 @@ export const TRANSLATIONS = {
     lightLastDay: "Last measured on {date}, {time}: ≈ {lux} lux",
     historyTab: "Battery history",
     batteryOnlyNote: "Only the battery is shown. Settings can only be changed on Logitech devices for now.",
+    inputNote: "Remap its keys and buttons under Buttons & Apps.",
+    genericHint: "Click Add, then press the key or button you want to change.",
+    genericAdd: "Add a key or button",
+    genericPress: "Press the key or button now…",
+    genericMissed: "No key was pressed within 15 seconds. Try again.",
+    genericEmpty: "Nothing remapped yet.",
     historyDay: "24 hours",
     historyWeek: "7 days",
     historyMonth: "30 days",
@@ -178,6 +184,7 @@ export const TRANSLATIONS = {
     busNames: {
       Bluetooth: "Bluetooth",
       USB: "USB",
+      "Built-in": "Built-in",
     } as Record<string, string>,
     deviceKinds: {
       Mouse: "Mouse",
@@ -270,6 +277,12 @@ export const TRANSLATIONS = {
     lightLastDay: "آخر قياس في {date}، الساعة {time}: ≈ {lux} lux",
     historyTab: "سجل البطارية",
     batteryOnlyNote: "تظهر البطارية فقط. لا يمكن حالياً تغيير الإعدادات إلا لأجهزة Logitech.",
+    inputNote: "غيّر وظائف أزراره ومفاتيحه من تبويب الأزرار والتطبيقات.",
+    genericHint: "اضغط إضافة، ثم اضغط المفتاح أو الزر الذي تريد تغييره.",
+    genericAdd: "إضافة مفتاح أو زر",
+    genericPress: "اضغط المفتاح أو الزر الآن…",
+    genericMissed: "لم يُضغط أي مفتاح خلال 15 ثانية. حاول مرة أخرى.",
+    genericEmpty: "لا توجد تغييرات بعد.",
     historyDay: "٢٤ ساعة",
     historyWeek: "٧ أيام",
     historyMonth: "٣٠ يوماً",
@@ -373,6 +386,7 @@ export const TRANSLATIONS = {
     busNames: {
       Bluetooth: "بلوتوث",
       USB: "USB",
+      "Built-in": "مدمج",
     } as Record<string, string>,
     deviceKinds: {
       Mouse: "ماوس",

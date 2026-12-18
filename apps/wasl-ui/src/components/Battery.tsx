@@ -16,6 +16,12 @@ const LEVEL_FILL: Record<string, number> = { Full: 100, Good: 60, Low: 25, Criti
 /** A device of another brand: Wasl only knows its battery, which Linux reports. */
 export const isBatteryOnly = (d: DeviceView) => d.id.startsWith("bluetooth:");
 
+/** A keyboard or mouse of any brand: keys and buttons can be remapped, through the root helper. */
+export const isInputDevice = (d: DeviceView) => d.id.startsWith("input:");
+
+/** Not a Logitech HID++ device: no settings, controls or backup to read from it. */
+export const isOtherBrand = (d: DeviceView) => isBatteryOnly(d) || isInputDevice(d);
+
 const isCharging = (d: DeviceView) => /^(slow )?charging$/i.test(d.charging_status);
 
 /** 0-100, or null: many devices do not know their level while they charge. */

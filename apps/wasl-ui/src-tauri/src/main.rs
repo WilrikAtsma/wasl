@@ -96,6 +96,9 @@ trait WaslDaemon {
     async fn set_os_platform(&self, device_id: &str, platform_idx: u8) -> zbus::Result<()>;
     async fn set_current_host(&self, device_id: &str, host_idx: u8) -> zbus::Result<()>;
     async fn set_control_remap(&self, device_id: &str, cid: u16, action_json: &str) -> zbus::Result<()>;
+    async fn get_input_profile(&self, device_id: &str) -> zbus::Result<String>;
+    async fn set_input_remap(&self, device_id: &str, code: u16, action_json: &str) -> zbus::Result<()>;
+    async fn capture_input_key(&self, device_id: &str) -> zbus::Result<u16>;
     #[zbus(signal)]
     fn devices_changed(&self) -> zbus::Result<()>;
 }
@@ -391,6 +394,29 @@ async fn set_control_remap(
     .await
 }
 
+/// Keyboards and mice of any brand: only through the daemon, which talks to the root helper.
+async fn daemon() -> Result<WaslDaemonProxy<'static>, String> {
+    let conn = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+    WaslDaemonProxy::new(&conn).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_input_profile(device_id: String) -> Result<serde_json::Value, String> {
+    let json = daemon().await?.get_input_profile(&device_id).await.map_err(|e| e.to_string())?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_input_remap(device_id: String, code: u16, action: RemapAction) -> Result<(), String> {
+    let json = serde_json::to_string(&action).map_err(|e| e.to_string())?;
+    daemon().await?.set_input_remap(&device_id, code, &json).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn capture_input_key(device_id: String) -> Result<u16, String> {
+    daemon().await?.capture_input_key(&device_id).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn get_device_profile(device_name: String) -> Result<DeviceProfile, String> {
     let profile = read_profile(&device_name).map_err(|e| e.to_string())?;
@@ -440,8 +466,14 @@ async fn battery_history(
 ) -> Result<BatteryHistory, String> {
     blocking(move || {
         // Other brands come from UPower, with their Bluetooth address in the ID
+        let bluetooth = |address: &str| address.len() >= 17 && address[..17].split(':').count() == 6;
         let uniq = match device_id.strip_prefix("bluetooth:") {
             Some(address) => address.to_string(),
+            // A keyboard or mouse of any brand: its Bluetooth address starts its ID, if it has one
+            None if device_id.starts_with("input:") => {
+                let place = &device_id["input:".len()..];
+                if bluetooth(place) { place[..17].to_string() } else { String::new() }
+            }
             None => {
                 let (path, _) = devices::parse_device_id(&device_id)?;
                 // Devices behind a receiver share its address, so that cannot tell them apart
@@ -576,6 +608,9 @@ fn main() {
             set_os_platform,
             set_current_host,
             set_control_remap,
+            get_input_profile,
+            set_input_remap,
+            capture_input_key,
             get_device_profile,
             add_app_rule,
             remove_app_rule,

@@ -1,0 +1,145 @@
+//! What a remapped key turns into. Pure: no devices, so it can be tested.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+
+pub const EV_KEY: u16 = 0x01;
+/// The scan code the keyboard sent with a key. It belongs to the original key, so it is dropped
+/// along with a remapped one.
+pub const EV_MSC: u16 = 0x04;
+pub const MSC_SCAN: u16 = 0x04;
+
+/// What a remapped key does. Codes are Linux key codes (`input-event-codes.h`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    /// Press these keys instead, in this order, and release them in reverse
+    Keys { codes: Vec<u16> },
+    /// Nothing for the desktop: the user's `wasld` is told, and runs a command as the user
+    Signal,
+}
+
+/// Remaps of one device, by the code of the key or button that is remapped.
+pub type Remaps = HashMap<u16, Action>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Out {
+    Event { type_: u16, code: u16, value: i32 },
+    Signal(u16),
+}
+
+/// Key codes the actions send: the virtual device must be able to send them.
+pub fn output_codes(remaps: &Remaps) -> impl Iterator<Item = u16> + '_ {
+    remaps.values().flat_map(|action| match action {
+        Action::Keys { codes } => codes.as_slice(),
+        Action::Signal => &[],
+    }).copied()
+}
+
+/// What one event from the device becomes. Everything that is not remapped passes unchanged.
+/// `value` of a key: 1 pressed, 0 released, 2 held (repeat).
+pub fn translate(remaps: &Remaps, type_: u16, code: u16, value: i32) -> Vec<Out> {
+    let key = |code, value| Out::Event { type_: EV_KEY, code, value };
+    match (type_, remaps.get(&code)) {
+        (EV_KEY, Some(Action::Keys { codes })) => match value {
+            1 => codes.iter().map(|&c| key(c, 1)).collect(),
+            0 => codes.iter().rev().map(|&c| key(c, 0)).collect(),
+            // Holding Ctrl+C repeats the C, with Ctrl still down
+            _ => codes.last().map(|&c| key(c, value)).into_iter().collect(),
+        },
+        (EV_KEY, Some(Action::Signal)) => {
+            if value == 1 {
+                vec![Out::Signal(code)]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => vec![Out::Event { type_, code, value }],
+    }
+}
+
+/// One frame: the events up to a `SYN_REPORT`. The scan code of a remapped key goes with it.
+pub fn translate_frame(remaps: &Remaps, frame: &[(u16, u16, i32)]) -> Vec<Out> {
+    let remapped = frame.iter().any(|&(t, c, _)| t == EV_KEY && remaps.contains_key(&c));
+    frame
+        .iter()
+        .filter(|&&(t, c, _)| !(remapped && t == EV_MSC && c == MSC_SCAN))
+        .flat_map(|&(t, c, v)| translate(remaps, t, c, v))
+        .collect()
+}
+
+/// Parse remaps as `wasld` sends them: `{"58": {"type": "keys", "codes": [29, 46]}}`.
+pub fn parse(json: &str) -> Result<Remaps, String> {
+    let raw: HashMap<String, Action> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    raw.into_iter()
+        .map(|(code, action)| Ok((code.parse::<u16>().map_err(|_| format!("not a key code: {code}"))?, action)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY_CAPSLOCK: u16 = 58;
+    const KEY_LEFTCTRL: u16 = 29;
+    const KEY_C: u16 = 46;
+    const KEY_A: u16 = 30;
+    const BTN_SIDE: u16 = 0x113;
+
+    fn remaps() -> Remaps {
+        parse(r#"{"58": {"type": "keys", "codes": [29, 46]}, "275": {"type": "signal"}}"#).unwrap()
+    }
+
+    fn keys(out: &[Out]) -> Vec<(u16, i32)> {
+        out.iter()
+            .map(|o| match *o {
+                Out::Event { code, value, .. } => (code, value),
+                Out::Signal(code) => (code, -1),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_key_becomes_a_shortcut_pressed_in_order_and_released_in_reverse() {
+        let r = remaps();
+        assert_eq!(keys(&translate(&r, EV_KEY, KEY_CAPSLOCK, 1)), [(KEY_LEFTCTRL, 1), (KEY_C, 1)]);
+        assert_eq!(keys(&translate(&r, EV_KEY, KEY_CAPSLOCK, 2)), [(KEY_C, 2)]);
+        assert_eq!(keys(&translate(&r, EV_KEY, KEY_CAPSLOCK, 0)), [(KEY_C, 0), (KEY_LEFTCTRL, 0)]);
+    }
+
+    #[test]
+    fn a_button_for_a_command_only_signals_once() {
+        let r = remaps();
+        assert_eq!(translate(&r, EV_KEY, BTN_SIDE, 1), [Out::Signal(BTN_SIDE)]);
+        assert!(translate(&r, EV_KEY, BTN_SIDE, 2).is_empty());
+        assert!(translate(&r, EV_KEY, BTN_SIDE, 0).is_empty());
+    }
+
+    #[test]
+    fn everything_else_passes_unchanged() {
+        let r = remaps();
+        assert_eq!(keys(&translate(&r, EV_KEY, KEY_A, 1)), [(KEY_A, 1)]);
+        // Mouse movement, and a key code number that only means something for EV_KEY
+        let moved = translate(&r, 0x02, KEY_CAPSLOCK, -3);
+        assert_eq!(moved, [Out::Event { type_: 0x02, code: KEY_CAPSLOCK, value: -3 }]);
+    }
+
+    #[test]
+    fn drops_the_scan_code_of_a_remapped_key_only() {
+        let r = remaps();
+        let caps = [(EV_MSC, MSC_SCAN, 0x3a), (EV_KEY, KEY_CAPSLOCK, 1)];
+        assert_eq!(keys(&translate_frame(&r, &caps)), [(KEY_LEFTCTRL, 1), (KEY_C, 1)]);
+        let a = [(EV_MSC, MSC_SCAN, 0x1e), (EV_KEY, KEY_A, 1)];
+        assert_eq!(translate_frame(&r, &a).len(), 2);
+    }
+
+    #[test]
+    fn lists_the_keys_actions_send_and_rejects_bad_input() {
+        let mut codes: Vec<u16> = output_codes(&remaps()).collect();
+        codes.sort();
+        assert_eq!(codes, [KEY_LEFTCTRL, KEY_C]);
+        assert!(parse(r#"{"caps": {"type": "signal"}}"#).is_err());
+        assert!(parse(r#"{"58": {"type": "run", "cmd": "rm"}}"#).is_err(), "no other action types");
+    }
+}

@@ -1,0 +1,163 @@
+//! Keyboards and mice of any brand, through the root helper `wasl-input` on the system bus.
+//! Wasl keeps their remaps here, per user; the helper only applies them.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tokio::sync::RwLock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use zbus::Connection;
+
+use wasl_hidpp::profiles::{file_slug, profiles_dir, write_atomic, RemapAction};
+
+use crate::uinput::{key_name_to_code, run_command};
+use crate::DaemonState;
+
+/// Starts the ID of every device from the helper.
+pub const ID_PREFIX: &str = "input:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    /// Bluetooth address, or "" for wired and built-in devices
+    pub uniq: String,
+    /// Whether the helper applies remaps to it right now
+    pub remapped: bool,
+}
+
+/// Remaps of one keyboard or mouse, by Linux key code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputProfile {
+    pub device_name: String,
+    #[serde(default)]
+    pub remaps: BTreeMap<u16, RemapAction>,
+}
+
+impl InputProfile {
+    /// The remaps as the helper takes them. Commands stay here: the helper only signals.
+    pub fn helper_json(&self) -> String {
+        let remaps: serde_json::Map<String, serde_json::Value> = self
+            .remaps
+            .iter()
+            .filter_map(|(code, action)| {
+                let action = match action {
+                    RemapAction::Default => return None,
+                    RemapAction::Command { .. } => json!({"type": "signal"}),
+                    RemapAction::KeyCombo { keys } => {
+                        let codes: Vec<u16> = keys.iter().filter_map(|k| key_name_to_code(k)).collect();
+                        if codes.is_empty() || codes.len() != keys.len() {
+                            return None;
+                        }
+                        json!({"type": "keys", "codes": codes})
+                    }
+                };
+                Some((code.to_string(), action))
+            })
+            .collect();
+        serde_json::Value::Object(remaps).to_string()
+    }
+
+    pub fn has_remaps(&self) -> bool {
+        self.remaps.values().any(|a| !matches!(a, RemapAction::Default))
+    }
+}
+
+fn profile_path(device_name: &str) -> Option<PathBuf> {
+    Some(profiles_dir().parent()?.join("input").join(format!("{}.json", file_slug(device_name))))
+}
+
+pub fn load(device_name: &str) -> InputProfile {
+    profile_path(device_name)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| InputProfile {
+            device_name: device_name.to_string(),
+            ..Default::default()
+        })
+}
+
+pub fn save(profile: &InputProfile) -> std::io::Result<()> {
+    let path = profile_path(&profile.device_name).ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
+    let text = serde_json::to_string_pretty(profile).map_err(std::io::Error::other)?;
+    write_atomic(&path, &text)
+}
+
+async fn helper(bus: &Connection) -> zbus::Result<zbus::Proxy<'static>> {
+    zbus::Proxy::new(bus, "org.wasl.Input", "/org/wasl/Input", "org.wasl.Input").await
+}
+
+/// Keyboards and mice the helper sees. Asking starts the helper if it is not running.
+pub async fn list(bus: &Connection) -> zbus::Result<Vec<InputDevice>> {
+    let raw: Vec<(String, String, String, String, bool)> = helper(bus).await?.call("ListDevices", &()).await?;
+    Ok(raw
+        .into_iter()
+        .map(|(id, name, kind, uniq, remapped)| InputDevice { id, name, kind, uniq, remapped })
+        .collect())
+}
+
+pub async fn apply(bus: &Connection, device_id: &str, profile: &InputProfile) -> zbus::Result<()> {
+    helper(bus).await?.call::<_, _, ()>("SetRemaps", &(device_id, profile.helper_json())).await
+}
+
+/// The next key pressed on a device, or `None` after 15 seconds without one.
+pub async fn capture(bus: &Connection, device_id: &str) -> zbus::Result<Option<u16>> {
+    let code: u16 = helper(bus).await?.call("CaptureKey", &(device_id,)).await?;
+    Ok((code != 0).then_some(code))
+}
+
+/// Runs the command of a key remapped to one, as this user. The helper, running as root, only
+/// says which key was pressed: it is sent to this connection alone.
+pub async fn run_commands(bus: Connection, state: Arc<RwLock<DaemonState>>) {
+    loop {
+        if let Err(e) = listen_for_commands(&bus, &state).await {
+            eprintln!("input helper signals: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+async fn listen_for_commands(bus: &Connection, state: &RwLock<DaemonState>) -> zbus::Result<()> {
+    let mut pressed = helper(bus).await?.receive_signal("Triggered").await?;
+    while let Some(message) = pressed.next().await {
+        let (device_id, code): (String, u16) = message.body().deserialize()?;
+        let name = state.read().await.inputs.iter().find(|d| d.id == device_id).map(|d| d.name.clone());
+        let Some(name) = name else { continue };
+        if let Some(RemapAction::Command { cmd }) = load(&name).remaps.get(&code) {
+            eprintln!("{name}: key {code}: running {cmd}");
+            run_command(cmd);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_gets_key_codes_and_never_the_command() {
+        let mut p = InputProfile { device_name: "AT keyboard".into(), ..Default::default() };
+        p.remaps.insert(58, RemapAction::KeyCombo { keys: vec!["Ctrl".into(), "C".into()] });
+        p.remaps.insert(275, RemapAction::Command { cmd: "flameshot gui".into() });
+        p.remaps.insert(30, RemapAction::Default);
+        let sent: serde_json::Value = serde_json::from_str(&p.helper_json()).unwrap();
+        assert_eq!(sent, json!({"58": {"type": "keys", "codes": [29, 46]}, "275": {"type": "signal"}}));
+        assert!(!p.helper_json().contains("flameshot"));
+        assert!(p.has_remaps());
+    }
+
+    #[test]
+    fn a_shortcut_with_an_unknown_key_is_not_half_sent() {
+        let mut p = InputProfile::default();
+        p.remaps.insert(58, RemapAction::KeyCombo { keys: vec!["Ctrl".into(), "Nonsense".into()] });
+        assert_eq!(p.helper_json(), "{}");
+    }
+}

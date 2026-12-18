@@ -32,7 +32,7 @@ git ls-files -co --exclude-standard | tar -cf - -T - | docker run --rm -i \
         cd /src
 
         cargo test --release -q --workspace
-        cargo build --release -q -p wasl-daemon -p wasl-cli
+        cargo build --release -q -p wasl-daemon -p wasl-cli -p wasl-input
         cd apps/wasl-ui
         npm ci --no-audit --no-fund --loglevel=error
         npx --yes @tauri-apps/cli@2 build --bundles deb

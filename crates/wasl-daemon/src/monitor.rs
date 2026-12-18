@@ -17,6 +17,7 @@ use wasl_hidpp::profiles::load_profile;
 
 use crate::app_rules::{self, ActiveRule};
 use crate::listener::{ListenerHandle, ListenerSpec};
+use crate::generic::{self, InputDevice};
 use crate::upower::{self, BatteryDevice};
 use crate::{active_window, emit_devices_changed, scan_conflicts, DaemonState, DeviceSnapshot};
 
@@ -76,13 +77,21 @@ pub struct Monitor {
     recorded: HashMap<String, BatteryPoint>,
     /// Bluetooth devices of other brands, with only their battery.
     others: Vec<BatteryDevice>,
-    /// To ask UPower about them. `None` until connected.
+    /// Keyboards and mice of any brand, from the root helper.
+    inputs: Vec<InputDevice>,
+    /// For UPower and the root helper. One connection for good: the helper drops a user's remaps
+    /// when the connection that set them closes.
     system_bus: Option<zbus::Connection>,
     upower_failed: bool,
+    helper_failed: bool,
 }
 
 impl Monitor {
-    pub fn new(state: Arc<RwLock<DaemonState>>, events: UnboundedSender<Event>) -> Self {
+    pub fn new(
+        state: Arc<RwLock<DaemonState>>,
+        events: UnboundedSender<Event>,
+        system_bus: Option<zbus::Connection>,
+    ) -> Self {
         Self {
             state,
             events,
@@ -93,8 +102,10 @@ impl Monitor {
             interrupted_rules: HashMap::new(),
             recorded: HashMap::new(),
             others: Vec::new(),
-            system_bus: None,
+            inputs: Vec::new(),
+            system_bus,
             upower_failed: false,
+            helper_failed: false,
         }
     }
 
@@ -246,13 +257,22 @@ impl Monitor {
         }
 
         self.others = self.read_other_batteries().await;
+        self.inputs = self.read_inputs().await;
         self.record_batteries().await;
 
+        // A Bluetooth keyboard or mouse of another brand: one device, with its battery from UPower
+        let battery_of = |d: &InputDevice| self.others.iter().find(|o| !d.uniq.is_empty() && o.address() == d.uniq);
         let snapshots: Vec<DeviceSnapshot> = self
             .devices
             .iter()
             .map(Into::into)
-            .chain(self.others.iter().map(Into::into))
+            .chain(self.inputs.iter().map(|d| DeviceSnapshot::for_input(d, battery_of(d))))
+            .chain(
+                self.others
+                    .iter()
+                    .filter(|o| !self.inputs.iter().any(|d| d.uniq == o.address()))
+                    .map(Into::into),
+            )
             .collect();
         let mut state = self.state.write().await;
         let changed = state.devices != snapshots;
@@ -260,15 +280,13 @@ impl Monitor {
             .light
             .retain(|id, _| snapshots.iter().any(|device| device.id == *id));
         state.devices = snapshots;
+        state.inputs = self.inputs.clone();
         state.conflicts = conflicts;
         Outcome { changed, retry }
     }
 
     /// Bluetooth devices of other brands, from UPower. None when UPower cannot be reached.
     async fn read_other_batteries(&mut self) -> Vec<BatteryDevice> {
-        if self.system_bus.is_none() {
-            self.system_bus = zbus::Connection::system().await.ok();
-        }
         let Some(bus) = &self.system_bus else {
             return Vec::new();
         };
@@ -288,10 +306,45 @@ impl Monitor {
                     eprintln!("cannot read batteries from UPower: {e}");
                 }
                 self.upower_failed = true;
-                self.system_bus = None; // connect again next time
                 Vec::new()
             }
         }
+    }
+
+    /// Keyboards and mice of any brand, except those Wasl already handles over HID++. Remaps of a
+    /// device the helper does not apply yet (it reconnected, or the helper restarted) are sent again.
+    async fn read_inputs(&mut self) -> Vec<InputDevice> {
+        let Some(bus) = &self.system_bus else {
+            return Vec::new();
+        };
+        let found = match generic::list(bus).await {
+            Ok(found) => {
+                self.helper_failed = false;
+                found
+            }
+            Err(e) => {
+                if !self.helper_failed {
+                    eprintln!("cannot reach the input helper (wasl-input): {e}");
+                }
+                self.helper_failed = true;
+                return Vec::new();
+            }
+        };
+        let hidpp = |d: &InputDevice| {
+            self.devices.iter().any(|h| {
+                (!d.uniq.is_empty() && h.endpoint.uniq.eq_ignore_ascii_case(&d.uniq)) || d.name.contains(&h.meta.name)
+            })
+        };
+        let inputs: Vec<InputDevice> = found.into_iter().filter(|d| !hidpp(d)).collect();
+        for device in inputs.iter().filter(|d| !d.remapped) {
+            let profile = generic::load(&device.name);
+            if profile.has_remaps() {
+                if let Err(e) = generic::apply(bus, &device.id, &profile).await {
+                    eprintln!("{}: cannot apply remaps: {e}", device.name);
+                }
+            }
+        }
+        inputs
     }
 
     async fn record_batteries(&mut self) {

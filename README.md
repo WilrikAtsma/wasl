@@ -41,7 +41,9 @@ Run `make install` again to update, or `make uninstall` to remove it (your setti
 
 The app also works without the daemon, but then remapped buttons, gestures and app rules do nothing, and other brands are not shown.
 
-**Other brands:** Bluetooth devices that report their battery to Linux (headsets, mice, keyboards, phones) are listed with their battery and its history, read from UPower. Their settings can only be changed on Logitech devices for now.
+**Other brands:**
+- **Keyboards and mice of any brand**, also your laptop's: remap their keys and buttons to a shortcut or a command. A small root helper (`wasl-input`) does this; your other programs still cannot read what you type. See [docs/ROADMAP.md](docs/ROADMAP.md).
+- **Bluetooth devices that report their battery** (headsets, mice, keyboards, phones): battery and its history, read from UPower.
 
 ## Per-app rules
 

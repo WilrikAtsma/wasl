@@ -10,6 +10,7 @@ name = "wasld"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false }
 libc = "0.2"
 wasl-hidpp = { path = "../wasl-hidpp" }
 serde = { version = "1", features = ["derive"] }

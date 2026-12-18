@@ -25,7 +25,9 @@ import type {
   RemapAction,
 } from "./types";
 import { DeviceIllustration } from "./components/DeviceIllustration";
-import { BatteryStatus, batteryText, isBatteryCritical, isBatteryOnly } from "./components/Battery";
+import { ActionMenu, sameAction, type ActionOption } from "./components/ActionMenu";
+import { BatteryStatus, batteryText, isBatteryCritical, isBatteryOnly, isInputDevice, isOtherBrand } from "./components/Battery";
+import { GenericButtons } from "./components/GenericButtons";
 import { DeviceIcon } from "./components/DeviceIcon";
 import { BatteryHistory } from "./components/BatteryHistory";
 import { deviceMapFor } from "./components/DeviceMap";
@@ -78,85 +80,6 @@ function formatUserError(raw: string): FormattedError {
     message: "An unexpected device communication error occurred.",
     raw,
   };
-}
-
-interface ActionOption {
-  label: string;
-  value: string;
-  action: RemapAction;
-  group: string;
-}
-
-function sameAction(a: RemapAction, b: RemapAction): boolean {
-  if (a.type === "command" && b.type === "command") return a.cmd === b.cmd;
-  if (a.type === "key_combo" && b.type === "key_combo") {
-    return a.keys.join("+").toLowerCase() === b.keys.join("+").toLowerCase();
-  }
-  return a.type === b.type && a.type === "default";
-}
-
-function ActionMenu({
-  value,
-  options,
-  disabled,
-  onSelect,
-}: {
-  value: string;
-  options: ActionOption[];
-  disabled?: boolean;
-  onSelect: (val: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const current = options.find((o) => o.value === value) ?? options[0];
-
-  return (
-    <div className="relative">
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => setOpen((o) => !o)}
-        className="min-w-[175px] flex items-center justify-between gap-2 text-[12.5px] font-medium px-3 py-1.5 rounded-lg bg-[#F2F2F7] hover:bg-[#E5E5EA] text-[#1D1D1F] dark:bg-[#2C2C2E] dark:hover:bg-[#3A3A3C] dark:text-[#F5F5F7] border border-black/[0.08] dark:border-white/[0.12] transition cursor-pointer disabled:opacity-50"
-      >
-        <span className="truncate">{current?.label}</span>
-        <ChevronDown className="w-3.5 h-3.5 opacity-60 shrink-0" />
-      </button>
-
-      {open && (
-        <>
-          <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
-          <div className="absolute end-0 mt-1.5 w-56 max-h-64 overflow-y-auto z-40 rounded-xl bg-white dark:bg-[#2C2C2E] border border-black/[0.1] dark:border-white/[0.14] shadow-xl py-1">
-            {options.map((opt, i) => {
-              const active = opt.value === value;
-              return (
-                <Fragment key={opt.value}>
-                {opt.group !== options[i - 1]?.group && (
-                  <div className="px-3 pt-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wide text-[#86868B]">
-                    {opt.group}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpen(false);
-                    onSelect(opt.value);
-                  }}
-                  className={`w-full px-3 py-2 text-start text-[12.5px] flex items-center justify-between gap-2 transition cursor-pointer ${
-                    active
-                      ? "bg-[#007AFF] text-white font-medium"
-                      : "text-[#1D1D1F] dark:text-[#F5F5F7] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
-                  }`}
-                >
-                  <span className="truncate">{opt.label}</span>
-                  {active && <Check className="w-3.5 h-3.5 shrink-0" />}
-                </button>
-                </Fragment>
-              );
-            })}
-          </div>
-        </>
-      )}
-    </div>
-  );
 }
 
 export default function App() {
@@ -258,7 +181,7 @@ export default function App() {
   const profile = selectedDevice ? (profileByName[selectedDevice.name] ?? null) : null;
 
   const loadDeviceDetails = useCallback(async (dev: DeviceView | null) => {
-    if (!dev || isBatteryOnly(dev)) return;
+    if (!dev || isOtherBrand(dev)) return;
     try {
       const [s, p] = await Promise.all([
         invoke<DeviceSettingsSnapshot>("get_device_settings", { deviceId: dev.id }),
@@ -302,14 +225,16 @@ export default function App() {
     void loadDeviceDetails(selectedDevice);
   }, [selectedDevice?.id, loadDeviceDetails]);
 
-  // Other brands have only an overview and a battery history
+  // Other brands: an overview, a battery history and, for keyboards and mice, their keys
   const batteryOnly = selectedDevice !== null && isBatteryOnly(selectedDevice);
+  const anyBrand = selectedDevice !== null && isInputDevice(selectedDevice);
+  const otherBrand = batteryOnly || anyBrand;
   useEffect(() => {
-    if (batteryOnly && (tab === "buttons" || tab === "diagnostics")) setTab("settings");
-  }, [batteryOnly, tab]);
+    if ((batteryOnly && tab === "buttons") || (otherBrand && tab === "diagnostics")) setTab("settings");
+  }, [batteryOnly, otherBrand, tab]);
 
   useEffect(() => {
-    if (!selectedDevice || isBatteryOnly(selectedDevice)) return;
+    if (!selectedDevice || isOtherBrand(selectedDevice)) return;
     let cancelled = false;
     setControlsLoading(true);
     invoke<DeviceSettingsSnapshot["controls"]>("get_device_controls", {
@@ -637,7 +562,7 @@ export default function App() {
                       {t.historyTab}
                     </button>
                     )}
-                    {!batteryOnly && (
+                    {!otherBrand && (
                     <button
                       onClick={() => setTab("diagnostics")}
                       className={`px-3.5 py-1 rounded-[7px] text-[12.5px] font-medium transition cursor-pointer ${
@@ -666,7 +591,7 @@ export default function App() {
                         <RotateCcw className="w-3 h-3" /> {t.undo}
                       </button>
                     )}
-                    {!batteryOnly && (
+                    {!otherBrand && (
                     <>
                     <button
                       type="button"
@@ -765,6 +690,7 @@ export default function App() {
                             <BatteryStatus device={selectedDevice} solar={hasSolar} t={t} />
                           )}
                           {batteryOnly && <p className="text-[12px] text-[#86868B]">{t.batteryOnlyNote}</p>}
+                          {anyBrand && <p className="text-[12px] text-[#86868B]">{t.inputNote}</p>}
                           {hasSolar && data?.daemon_connected && (
                             <LightCheck
                               key={selectedDevice.id}
@@ -803,7 +729,19 @@ export default function App() {
                   </div>
                 )}
 
-                {tab === "buttons" && (
+                {tab === "buttons" && anyBrand && (
+                  <div className="pb-8">
+                    <GenericButtons
+                      deviceId={selectedDevice.id}
+                      options={[...BASIC_ACTIONS, CUSTOM_ACTION, ...AI_ACTIONS]}
+                      saving={saving}
+                      t={t}
+                      write={(action) => void runWrite(action)}
+                    />
+                  </div>
+                )}
+
+                {tab === "buttons" && !anyBrand && (
                   <div className="space-y-6 pb-8">
                     {/* Button & Key Remapping */}
                     <section className="space-y-2">

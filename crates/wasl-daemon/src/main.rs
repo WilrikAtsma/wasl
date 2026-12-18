@@ -1,5 +1,6 @@
 mod active_window;
 mod app_rules;
+mod generic;
 mod hotplug;
 mod listener;
 mod monitor;
@@ -64,6 +65,8 @@ pub struct DaemonState {
     /// Last light measurement of solar devices, by device ID. Clock time, because an `Instant` does
     /// not count the time the computer sleeps: yesterday's light would look recent.
     pub light: HashMap<String, (u16, SystemTime)>,
+    /// Keyboards and mice of any brand, as the root helper last listed them.
+    pub inputs: Vec<generic::InputDevice>,
 }
 
 impl From<&ScannedDevice> for DeviceSnapshot {
@@ -106,6 +109,36 @@ impl From<&ScannedDevice> for DeviceSnapshot {
     }
 }
 
+impl DeviceSnapshot {
+    /// A keyboard or mouse of any brand. Its battery, if UPower knows it, comes with it.
+    fn for_input(d: &generic::InputDevice, battery: Option<&upower::BatteryDevice>) -> Self {
+        let b = battery.map(|b| &b.battery);
+        let bus = if !d.uniq.is_empty() {
+            "Bluetooth"
+        } else if d.id.contains("usb-") {
+            "USB"
+        } else {
+            "Built-in"
+        };
+        Self {
+            id: d.id.clone(),
+            path: String::new(),
+            device_idx: 0,
+            // UPower's name, if it has one: the battery history is kept under it
+            name: battery.map_or_else(|| d.name.clone(), |b| b.name.clone()),
+            kind: d.kind.clone(),
+            bus: bus.into(),
+            protocol: String::new(),
+            has_battery: b.is_some(),
+            battery_percent: b.and_then(|b| b.percentage).map_or(-1, i32::from),
+            battery_level: b.and_then(|b| b.level_label).unwrap_or_default().to_string(),
+            charging_status: b.map_or_else(|| "Unknown".into(), |b| b.charging.to_string()),
+            external_power: false,
+            features: Vec::new(),
+        }
+    }
+}
+
 /// A device of another brand: only its battery is known.
 impl From<&upower::BatteryDevice> for DeviceSnapshot {
     fn from(d: &upower::BatteryDevice) -> Self {
@@ -140,6 +173,24 @@ pub fn scan_conflicts() -> Vec<ConflictSnapshot> {
 pub struct WaslDbus {
     state: Arc<RwLock<DaemonState>>,
     events: UnboundedSender<Event>,
+    /// The same connection the monitor uses for the root helper
+    system_bus: Option<zbus::Connection>,
+}
+
+impl WaslDbus {
+    async fn input_name(&self, device_id: &str) -> fdo::Result<String> {
+        let state = self.state.read().await;
+        let device = state.inputs.iter().find(|d| d.id == device_id);
+        device
+            .map(|d| d.name.clone())
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("no such keyboard or mouse: {device_id}")))
+    }
+
+    fn helper_bus(&self) -> fdo::Result<&zbus::Connection> {
+        self.system_bus
+            .as_ref()
+            .ok_or_else(|| fdo::Error::Failed("no connection to the system bus".into()))
+    }
 }
 
 /// Run device I/O off the async threads and turn its error into a D-Bus error.
@@ -181,7 +232,10 @@ impl WaslDbus {
         {
             let mut guard = self.state.write().await;
             // This scan only looks for HID++ devices: keep the other brands until the monitor's next scan
-            let others = guard.devices.iter().filter(|d| d.id.starts_with(upower::ID_PREFIX));
+            let others = guard
+                .devices
+                .iter()
+                .filter(|d| d.id.starts_with(upower::ID_PREFIX) || d.id.starts_with(generic::ID_PREFIX));
             devices.extend(others.cloned());
             guard.devices = devices.clone();
             guard.conflicts = conflicts;
@@ -269,6 +323,36 @@ impl WaslDbus {
         blocking(move || devices::set_control_remap(&device_id, cid, action)).await
     }
 
+    /// Remaps of a keyboard or mouse of any brand, as JSON.
+    async fn get_input_profile(&self, device_id: String) -> fdo::Result<String> {
+        let name = self.input_name(&device_id).await?;
+        serde_json::to_string(&generic::load(&name)).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    /// What a key or button of a keyboard or mouse of any brand does. `default` gives it back.
+    async fn set_input_remap(&self, device_id: String, code: u16, action_json: String) -> fdo::Result<()> {
+        let action: RemapAction = from_json(&action_json)?;
+        let name = self.input_name(&device_id).await?;
+        let mut profile = generic::load(&name);
+        if action == RemapAction::Default {
+            profile.remaps.remove(&code);
+        } else {
+            profile.remaps.insert(code, action);
+        }
+        generic::save(&profile).map_err(|e| fdo::Error::Failed(format!("cannot save the profile file: {e}")))?;
+        generic::apply(self.helper_bus()?, &device_id, &profile)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    /// The next key or button pressed on a keyboard or mouse of any brand; 0 after 15 seconds.
+    async fn capture_input_key(&self, device_id: String) -> fdo::Result<u16> {
+        let code = generic::capture(self.helper_bus()?, &device_id)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        Ok(code.unwrap_or(0))
+    }
+
     async fn test_uinput_action(&self, action_json: String) -> fdo::Result<()> {
         let action: RemapAction = from_json(&action_json)?;
         blocking(move || {
@@ -310,6 +394,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     }));
     let (events, event_queue) = unbounded_channel();
+    // For UPower and the root helper; without it, only the HID++ devices
+    let system_bus = zbus::Connection::system().await.ok();
 
     // Claim the name first: a second daemon must stop here, before it touches any device
     let conn = zbus::connection::Builder::session()?
@@ -321,6 +407,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             WaslDbus {
                 state: Arc::clone(&state),
                 events: events.clone(),
+                system_bus: system_bus.clone(),
             },
         )?
         .build()
@@ -328,6 +415,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("wasld listening on session D-Bus (org.wasl.Daemon)");
 
     hotplug::spawn_hidraw_hotplug_monitor(events.clone());
-    Monitor::new(state, events).run(conn, event_queue).await?;
+    if let Some(bus) = system_bus.clone() {
+        tokio::spawn(generic::run_commands(bus, Arc::clone(&state)));
+    }
+    Monitor::new(state, events, system_bus).run(conn, event_queue).await?;
     Ok(())
 }

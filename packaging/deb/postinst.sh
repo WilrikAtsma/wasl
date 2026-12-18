@@ -12,6 +12,9 @@ desktop_users() {
 }
 
 if [ "$1" = "configure" ]; then
+    # The root helper starts when Wasl asks for it; after an update, the new version
+    systemctl daemon-reload || true
+    systemctl try-restart wasl-input.service || true
     udevadm control --reload-rules || true
     udevadm trigger --subsystem-match=hidraw --subsystem-match=misc || true
     # Starts at every login, for every user

@@ -1,0 +1,6 @@
+# Starts wasl-input when Wasl first asks for it
+[D-BUS Service]
+Name=org.wasl.Input
+Exec=/usr/bin/wasl-input
+User=root
+SystemdService=wasl-input.service

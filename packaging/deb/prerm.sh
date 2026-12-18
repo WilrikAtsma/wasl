@@ -13,6 +13,7 @@ desktop_users() {
 
 if [ "$1" = "remove" ]; then
     systemctl --global disable wasld.service || true
+    systemctl stop wasl-input.service || true
     pkill -x wasl 2>/dev/null || true # the window
     # Stopping hands remapped keys back to the desktop, before the program is gone
     for user in $(desktop_users); do
