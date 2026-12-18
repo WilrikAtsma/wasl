@@ -66,6 +66,8 @@ pub struct DashboardPayload {
     pub conflicts: Vec<ConflictView>,
     /// Connected devices we may not open, because the udev rule is missing.
     pub inaccessible: Vec<String>,
+    /// Why keyboards and mice of other brands are missing, or "" when the root helper answers.
+    pub input_helper_error: String,
     pub light: Vec<LightReading>,
 }
 
@@ -84,6 +86,7 @@ pub struct LightReading {
 trait WaslDaemon {
     async fn list_devices(&self) -> zbus::Result<Vec<DeviceView>>;
     async fn get_conflicts(&self) -> zbus::Result<Vec<ConflictView>>;
+    async fn get_input_helper_error(&self) -> zbus::Result<String>;
     async fn refresh(&self) -> zbus::Result<Vec<DeviceView>>;
     async fn get_light_readings(&self) -> zbus::Result<Vec<(String, u16, u64)>>;
     async fn get_device_settings(&self, device_id: &str) -> zbus::Result<String>;
@@ -233,7 +236,7 @@ where
 }
 
 async fn load_dashboard(rescan: bool) -> Result<DashboardPayload, String> {
-    let (daemon_connected, devices, conflicts, light) = via_daemon(
+    let (daemon_connected, devices, conflicts, light, input_helper_error) = via_daemon(
         |daemon| async move {
             let devices = if rescan {
                 daemon.refresh().await?
@@ -243,9 +246,10 @@ async fn load_dashboard(rescan: bool) -> Result<DashboardPayload, String> {
             let conflicts = daemon.get_conflicts().await?;
             // Not worth failing for: a daemon from before this existed does not have it
             let light = daemon.get_light_readings().await.unwrap_or_default();
-            Ok((true, devices, conflicts, light))
+            let input_helper_error = daemon.get_input_helper_error().await.unwrap_or_default();
+            Ok((true, devices, conflicts, light, input_helper_error))
         },
-        || Ok((false, direct_scan_devices(), direct_scan_conflicts(), Vec::new())),
+        || Ok((false, direct_scan_devices(), direct_scan_conflicts(), Vec::new(), String::new())),
     )
     .await?;
     let inaccessible = blocking(|| Ok(devices::inaccessible_devices())).await?;
@@ -255,6 +259,7 @@ async fn load_dashboard(rescan: bool) -> Result<DashboardPayload, String> {
         devices,
         conflicts,
         inaccessible,
+        input_helper_error,
         light: light
             .into_iter()
             .map(|(device_id, lux, seconds_ago)| LightReading {

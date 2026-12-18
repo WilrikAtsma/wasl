@@ -67,6 +67,8 @@ pub struct DaemonState {
     pub light: HashMap<String, (u16, SystemTime)>,
     /// Keyboards and mice of any brand, as the root helper last listed them.
     pub inputs: Vec<generic::InputDevice>,
+    /// Why the root helper could not list them, or "" when it could
+    pub input_helper_error: String,
 }
 
 impl From<&ScannedDevice> for DeviceSnapshot {
@@ -215,6 +217,11 @@ impl WaslDbus {
 
     async fn get_conflicts(&self) -> Vec<ConflictSnapshot> {
         self.state.read().await.conflicts.clone()
+    }
+
+    /// Why keyboards and mice of other brands are missing, or "" when the root helper answers.
+    async fn get_input_helper_error(&self) -> String {
+        self.state.read().await.input_helper_error.clone()
     }
 
     async fn refresh(

@@ -83,7 +83,8 @@ pub struct Monitor {
     /// when the connection that set them closes.
     system_bus: Option<zbus::Connection>,
     upower_failed: bool,
-    helper_failed: bool,
+    /// Why the root helper did not answer the last time, if it did not
+    helper_error: Option<String>,
 }
 
 impl Monitor {
@@ -105,7 +106,7 @@ impl Monitor {
             inputs: Vec::new(),
             system_bus,
             upower_failed: false,
-            helper_failed: false,
+            helper_error: None,
         }
     }
 
@@ -281,6 +282,7 @@ impl Monitor {
             .retain(|id, _| snapshots.iter().any(|device| device.id == *id));
         state.devices = snapshots;
         state.inputs = self.inputs.clone();
+        state.input_helper_error = self.helper_error.clone().unwrap_or_default();
         state.conflicts = conflicts;
         Outcome { changed, retry }
     }
@@ -315,18 +317,20 @@ impl Monitor {
     /// device the helper does not apply yet (it reconnected, or the helper restarted) are sent again.
     async fn read_inputs(&mut self) -> Vec<InputDevice> {
         let Some(bus) = &self.system_bus else {
+            self.helper_error = Some("no connection to the system bus".into());
             return Vec::new();
         };
         let found = match generic::list(bus).await {
             Ok(found) => {
-                self.helper_failed = false;
+                self.helper_error = None;
                 found
             }
             Err(e) => {
-                if !self.helper_failed {
-                    eprintln!("cannot reach the input helper (wasl-input): {e}");
+                let error = e.to_string();
+                if self.helper_error.as_ref() != Some(&error) {
+                    eprintln!("cannot reach the input helper (wasl-input): {error}");
                 }
-                self.helper_failed = true;
+                self.helper_error = Some(error);
                 return Vec::new();
             }
         };

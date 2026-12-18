@@ -34,6 +34,8 @@ export interface DashboardPayload {
   devices: DeviceView[];
   conflicts: ConflictView[];
   inaccessible: string[];
+  /** Why keyboards and mice of other brands are missing, or "" when the root helper answers. */
+  input_helper_error: string;
   light: LightReading[];
 }
 

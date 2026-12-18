@@ -4,7 +4,7 @@ export const TRANSLATIONS = {
   en: {
     appName: "Wasl",
     devices: "Devices",
-    noDevices: "No Logitech devices found. Wake your device and click Refresh.",
+    noDevices: "No devices found. Wake your device and click Refresh.",
     daemonActive: "Daemon Active",
     liveSync: "Live",
     refresh: "Refresh",
@@ -19,6 +19,7 @@ export const TRANSLATIONS = {
     restoredToast: "Backup restored",
     restoreConfirm: "Replace current settings?",
     noAccess: "is connected, but this user may not open it. Install the udev rule (see README), then reconnect the device.",
+    helperDown: "Keyboards and mice of other brands cannot be shown: Wasl's input helper does not answer.",
     errorTitle: "Could not complete request",
     copyError: "Copy Error",
     copiedError: "Copied",
@@ -207,7 +208,7 @@ export const TRANSLATIONS = {
   ar: {
     appName: "وصل",
     devices: "الأجهزة",
-    noDevices: "لم يتم العثور على أجهزة لوجيتك. حرّك الجهاز أو اضغط تحديث.",
+    noDevices: "لم يتم العثور على أجهزة. حرّك الجهاز أو اضغط تحديث.",
     daemonActive: "الخدمة متصلة",
     liveSync: "تحديث تلقائي",
     refresh: "تحديث",
@@ -222,6 +223,7 @@ export const TRANSLATIONS = {
     restoredToast: "تمت الاستعادة بنجاح",
     restoreConfirm: "استبدال الإعدادات الحالية؟",
     noAccess: "متصل، لكن هذا المستخدم لا يملك صلاحية فتحه. ثبّت قاعدة udev (راجع README) ثم أعد توصيل الجهاز.",
+    helperDown: "لا يمكن عرض لوحات المفاتيح والفئران من العلامات الأخرى: مساعد الإدخال في وصل لا يستجيب.",
     errorTitle: "تعذّر إتمام الطلب",
     copyError: "نسخ الخطأ",
     copiedError: "تم النسخ",

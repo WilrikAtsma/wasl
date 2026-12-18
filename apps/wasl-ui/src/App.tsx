@@ -484,6 +484,18 @@ export default function App() {
               </div>
             )}
 
+            {data?.input_helper_error && (
+              <div className="px-4 py-3 rounded-xl bg-[#FF9500]/10 border border-[#FF9500]/25 flex items-center gap-3 text-[12.5px] text-[#9A5B00] dark:text-[#FFD60A]">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-[#FF9500]" />
+                <span className="min-w-0">
+                  {t.helperDown}{" "}
+                  <code dir="ltr" className="font-mono text-[11.5px] break-words">
+                    {data.input_helper_error}
+                  </code>
+                </span>
+              </div>
+            )}
+
             {error && (
               <div className="px-4 py-3.5 rounded-2xl bg-[#FF3B30]/10 border border-[#FF3B30]/25 flex items-start justify-between gap-4">
                 <div className="space-y-1 min-w-0">
