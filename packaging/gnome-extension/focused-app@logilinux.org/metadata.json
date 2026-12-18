@@ -1,7 +1,0 @@
-{
-  "uuid": "focused-app@logilinux.org",
-  "name": "LogiLinux Focused App",
-  "description": "Tells the LogiLinux daemon which app is focused, so per-app settings work on Wayland. Shares only the app's name, never window titles.",
-  "shell-version": ["45", "46", "47", "48", "49", "50"],
-  "version": 2
-}

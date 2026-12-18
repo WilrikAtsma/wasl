@@ -1,0 +1,18 @@
+[package]
+name = "wasl-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wasl background daemon exposing Logitech HID++ devices over D-Bus"
+
+[[bin]]
+name = "wasld"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+wasl-hidpp = { path = "../wasl-hidpp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

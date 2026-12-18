@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/logilinux-hidpp",
-    "crates/logilinux-cli",
-    "crates/logilinux-daemon",
+    "crates/wasl-hidpp",
+    "crates/wasl-cli",
+    "crates/wasl-daemon",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

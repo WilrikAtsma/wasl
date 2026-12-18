@@ -1,0 +1,69 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Wasl",
+  "version": "0.3.0",
+  "identifier": "org.wasl.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Wasl",
+        "width": 1160,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 620,
+        "resizable": true,
+        "decorations": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "publisher": "Wasl",
+    "category": "Utility",
+    "shortDescription": "Settings for Logitech mice and keyboards, battery for every Bluetooth device",
+    "longDescription": "Change settings of Logitech mice and keyboards, remap buttons and keys, set rules per app and follow the battery. Talks to the devices directly, without Solaar or logiops.",
+    "targets": [
+      "deb",
+      "appimage"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0"
+        ],
+        "conflicts": ["logi-linux"],
+        "replaces": ["logi-linux"],
+        "recommends": [
+          "x11-utils"
+        ],
+        "files": {
+          "/usr/bin/wasld": "../../../target/release/wasld",
+          "/usr/bin/waslctl": "../../../target/release/waslctl",
+          "/usr/lib/systemd/user/wasld.service": "../../../packaging/systemd/wasld.service",
+          "/usr/share/dbus-1/services/org.wasl.Daemon.service": "../../../packaging/dbus/org.wasl.Daemon.service",
+          "/usr/lib/udev/rules.d/70-wasl.rules": "../../../udev/70-wasl.rules",
+          "/usr/share/gnome-shell/extensions/focused-app@wasl.org/metadata.json": "../../../packaging/gnome-extension/focused-app@wasl.org/metadata.json",
+          "/usr/share/gnome-shell/extensions/focused-app@wasl.org/extension.js": "../../../packaging/gnome-extension/focused-app@wasl.org/extension.js"
+        },
+        "postInstallScript": "../../../packaging/deb/postinst.sh",
+        "preRemoveScript": "../../../packaging/deb/prerm.sh"
+      }
+    }
+  }
+}

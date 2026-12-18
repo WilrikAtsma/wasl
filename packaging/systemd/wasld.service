@@ -1,0 +1,16 @@
+[Unit]
+Description=Wasl HID++ Background Daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+# `make install-service` changes this path to ~/.cargo/bin
+ExecStart=/usr/bin/wasld
+Restart=on-failure
+RestartSec=3
+# Apps started by a remapped key must survive a restart of the daemon
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

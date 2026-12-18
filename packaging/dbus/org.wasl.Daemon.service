@@ -1,0 +1,5 @@
+# Lets D-Bus start the daemon when the app asks for it and it is not running yet
+[D-BUS Service]
+Name=org.wasl.Daemon
+Exec=/usr/bin/wasld
+SystemdService=wasld.service

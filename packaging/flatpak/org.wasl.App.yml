@@ -1,0 +1,32 @@
+app-id: org.wasl.App
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node22
+command: wasl
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=all
+  - --talk-name=org.wasl.Daemon
+  - --own-name=org.wasl.App
+modules:
+  - name: wasl
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
+    build-commands:
+      - npm --prefix apps/wasl-ui ci
+      - npm --prefix apps/wasl-ui run build
+      - cargo build --release --manifest-path apps/wasl-ui/src-tauri/Cargo.toml
+      - cargo build --release -p wasl-daemon -p wasl-cli
+      - install -Dm755 apps/wasl-ui/src-tauri/target/release/wasl /app/bin/wasl
+      - install -Dm755 target/release/wasld /app/bin/wasld
+      - install -Dm755 target/release/waslctl /app/bin/waslctl
+      - install -Dm644 apps/wasl-ui/src-tauri/icons/icon.png /app/share/icons/hicolor/512x512/apps/org.wasl.App.png
+    sources:
+      - type: dir
+        path: ../..

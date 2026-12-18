@@ -1,6 +1,6 @@
-# What Solaar can do that LogiLinux can't (yet)
+# What Solaar can do that Wasl can't (yet)
 
-Compared on 2026-12-17: Solaar 1.1.19 against LogiLinux, on an MX Master 3 (mouse) and a Signature Slim Solar+ (keyboard), both over Bluetooth.
+Compared on 2026-12-17: Solaar 1.1.19 against Wasl, on an MX Master 3 (mouse) and a Signature Slim Solar+ (keyboard), both over Bluetooth.
 
 ## Build first
 
@@ -12,7 +12,7 @@ Compared on 2026-12-17: Solaar 1.1.19 against LogiLinux, on an MX Master 3 (mous
 
 ### Where to start in the code
 
-1. **Shortcuts:** `RemapAction::KeyCombo` already exists and is sent by `send_combo`. Add names in `key_name_to_code` (`crates/logilinux-daemon/src/uinput.rs`); the list in the app is `BASIC_ACTIONS` (`App.tsx`). Unknown names are now skipped silently: show an error instead.
+1. **Shortcuts:** `RemapAction::KeyCombo` already exists and is sent by `send_combo`. Add names in `key_name_to_code` (`crates/wasl-daemon/src/uinput.rs`); the list in the app is `BASIC_ACTIONS` (`App.tsx`). Unknown names are now skipped silently: show an error instead.
 2. **Side wheel:** `set_thumb_wheel` can already divert the wheel, but `listen` (`listener.rs`) ignores its events, and `apply_profile` always sets divert to `false`. In Solaar, event 0 of feature `0x2150` starts with the movement as a signed 16-bit number. While diverted, the wheel no longer scrolls sideways.
 3. **Turn off keys:** the keyboard does this itself, no daemon needed. In Solaar: function 0 = which keys can be turned off, 1 = read, 2 = write. Bits: Caps Lock `0x01`, Num Lock `0x02`, Scroll Lock `0x04`, Insert `0x08`, Windows `0x10`. The ID is already in `features.rs` (`KEYBOARD_DISABLE_KEYS`).
 

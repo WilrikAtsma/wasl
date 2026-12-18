@@ -1,4 +1,4 @@
-pkgname=logilinux
+pkgname=wasl
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Standalone open-source Linux companion for Logitech mice and keyboards"
@@ -11,21 +11,21 @@ source=()
 
 build() {
   cd "$startdir/../.."
-  npm --prefix apps/logilinux-ui ci
-  npm --prefix apps/logilinux-ui run build
-  cargo build --release -p logilinux-daemon -p logilinux-cli
-  cargo build --release --manifest-path apps/logilinux-ui/src-tauri/Cargo.toml
+  npm --prefix apps/wasl-ui ci
+  npm --prefix apps/wasl-ui run build
+  cargo build --release -p wasl-daemon -p wasl-cli
+  cargo build --release --manifest-path apps/wasl-ui/src-tauri/Cargo.toml
 }
 
 package() {
   cd "$startdir/../.."
-  install -Dm755 target/release/logilinuxd "$pkgdir/usr/bin/logilinuxd"
-  install -Dm755 target/release/logilinux "$pkgdir/usr/bin/logilinux"
-  install -Dm755 apps/logilinux-ui/src-tauri/target/release/logilinux-ui "$pkgdir/usr/bin/logilinux-ui"
-  install -Dm644 udev/70-logilinux.rules "$pkgdir/usr/lib/udev/rules.d/70-logilinux.rules"
-  install -Dm644 packaging/systemd/logilinuxd.service "$pkgdir/usr/lib/systemd/user/logilinuxd.service"
-  install -Dm644 apps/logilinux-ui/src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/logilinux.png"
-  install -Dm644 packaging/logilinux.desktop "$pkgdir/usr/share/applications/logilinux.desktop"
-  local ext=focused-app@logilinux.org
+  install -Dm755 target/release/wasld "$pkgdir/usr/bin/wasld"
+  install -Dm755 target/release/waslctl "$pkgdir/usr/bin/waslctl"
+  install -Dm755 apps/wasl-ui/src-tauri/target/release/wasl "$pkgdir/usr/bin/wasl"
+  install -Dm644 udev/70-wasl.rules "$pkgdir/usr/lib/udev/rules.d/70-wasl.rules"
+  install -Dm644 packaging/systemd/wasld.service "$pkgdir/usr/lib/systemd/user/wasld.service"
+  install -Dm644 apps/wasl-ui/src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/wasl.png"
+  install -Dm644 packaging/wasl.desktop "$pkgdir/usr/share/applications/wasl.desktop"
+  local ext=focused-app@wasl.org
   install -Dm644 -t "$pkgdir/usr/share/gnome-shell/extensions/$ext" "packaging/gnome-extension/$ext/"*
 }

@@ -1,25 +1,29 @@
-# LogiLinux
+# Wasl
 
-Configure Logitech mice and keyboards on Linux. Talks HID++ 2.0 directly to `/dev/hidraw*`, so it does not need Solaar, `logiops` or `ratbagd`.
+**Wasl** (وصل, "connection") connects your mice, keyboards and headsets to Linux: settings for Logitech devices, battery for every Bluetooth device. It talks HID++ 2.0 directly to `/dev/hidraw*`, so it does not need Solaar, `logiops` or `ratbagd`.
+
+Formerly **LogiLinux**. Installing Wasl replaces it and takes over your settings and battery history.
 
 ## Quick start
 
 ```bash
 make udev      # once: access without root (asks for your password)
-make install   # LogiLinux in your apps menu, and the background daemon
+make install   # Wasl in your apps menu, and the background daemon
 ```
 
-Then open **LogiLinux** from your apps. Run `make install` again to update, or `make uninstall` to remove it (your settings stay). Closing the window keeps it in the tray.
+Then open **Wasl** from your apps. Run `make install` again to update, or `make uninstall` to remove it (your settings stay). Closing the window keeps it in the tray.
 
 `make start` runs the app from this folder without installing it, for development.
 
 | Part | What it does |
 |---|---|
 | App | Change settings, back up and restore |
-| Daemon | Remapped buttons, gestures and per-app rules; applies your settings again when a device reconnects |
+| Daemon | Remapped buttons, gestures and per-app rules; applies your settings again when a device reconnects; battery of Bluetooth devices of other brands |
 | CLI | Inspect devices |
 
-The app also works without the daemon, but then remapped buttons, gestures and app rules do nothing.
+The app also works without the daemon, but then remapped buttons, gestures and app rules do nothing, and other brands are not shown.
+
+**Other brands:** Bluetooth devices that report their battery to Linux (headsets, mice, keyboards, phones) are listed with their battery and its history, read from UPower. Their settings can only be changed on Logitech devices for now.
 
 ## Per-app rules
 
@@ -34,31 +38,31 @@ To install the extension, click **Turn on** in the app (Buttons & Apps), then lo
 ## Packages
 
 ```bash
-make bundle   # .deb and .AppImage in apps/logilinux-ui/src-tauri/target/release/bundle/
+make bundle   # .deb and .AppImage in apps/wasl-ui/src-tauri/target/release/bundle/
 ```
 
 Building needs `libayatana-appindicator3-dev` (tray icon).
 
 - **.deb**: includes the app, daemon, CLI, udev rule and GNOME extension. The daemon starts at the next login.
 - **AppImage**: app only. Run `make udev` once, and `make install` for the daemon.
-- **AUR** (`packaging/aur`): enable the daemon with `systemctl --user enable --now logilinuxd`.
+- **AUR** (`packaging/aur`): enable the daemon with `systemctl --user enable --now wasld`.
 
 ## Files
 
-| Path in `~/.config/logilinux/` | Content |
+| Path in `~/.config/wasl/` | Content |
 |---|---|
 | `profiles/<device>.json` | Saved settings. A damaged file is reported, never overwritten |
 | `backups/<device>.backup.json` | Your last backup |
 | `backups/<device>.before-restore.json` | State just before the last restore |
 
-The battery history is in `~/.local/share/logilinux/battery/<device>.csv` (time, %, charging, lux). Older history comes from UPower. It stays on your computer.
+The battery history is in `~/.local/share/wasl/battery/<device>.csv` (time, %, charging, lux). Older history comes from UPower. It stays on your computer.
 
 ## CLI and tests
 
 ```bash
 make test
-cargo run -p logilinux-cli -- list       # connected devices
-cargo run -p logilinux-cli -- features   # HID++ feature table
-cargo run -p logilinux-cli -- battery    # battery status
-journalctl --user -u logilinuxd -f       # what the daemon is doing
+cargo run -p wasl-cli -- list       # connected devices
+cargo run -p wasl-cli -- features   # HID++ feature table
+cargo run -p wasl-cli -- battery    # battery status
+journalctl --user -u wasld -f       # what the daemon is doing
 ```

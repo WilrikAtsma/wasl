@@ -1,0 +1,19 @@
+[package]
+name = "wasl"
+version = "0.3.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+wasl-hidpp = { path = "../../../crates/wasl-hidpp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
+tokio = { version = "1", features = ["full"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Wasl
+Comment=Settings for Logitech mice and keyboards, battery for every Bluetooth device
+Comment[ar]=إعدادات ماوس ولوحة مفاتيح لوجيتك، والبطارية لكل أجهزة البلوتوث
+Exec=wasl
+Icon=wasl
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=wasl;logilinux;logitech;logi;bluetooth;headset;mouse;keyboard;mx;master;dpi;buttons;keys;battery;
+StartupWMClass=wasl
+StartupNotify=true
