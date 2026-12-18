@@ -1,6 +1,6 @@
 # Wasl
 
-**Wasl** (وصل, "connection") connects your mice, keyboards and headsets to Linux: settings for Logitech devices, battery for every Bluetooth device. It talks HID++ 2.0 directly to `/dev/hidraw*`, so it does not need Solaar, `logiops` or `ratbagd`.
+**Wasl** (وصل, "connection") connects your mice, keyboards and headsets to Linux: battery for every Bluetooth device, buttons and settings for Logitech (more brands coming). It talks HID++ 2.0 directly to `/dev/hidraw*`, so it does not need Solaar, `logiops` or `ratbagd`.
 
 Formerly **LogiLinux**. Installing Wasl replaces it and takes over your settings and battery history.
 
