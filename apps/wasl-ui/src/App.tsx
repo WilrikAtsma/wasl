@@ -334,6 +334,8 @@ export default function App() {
     { label: t.actionUndo, value: "undo", action: { type: "key_combo", keys: ["Ctrl", "Z"] } },
     { label: t.actionBack, value: "back", action: { type: "key_combo", keys: ["Back"] } },
     { label: t.actionForward, value: "forward", action: { type: "key_combo", keys: ["Forward"] } },
+    { label: t.actionCloseTab, value: "closetab", action: { type: "key_combo", keys: ["Ctrl", "W"] } },
+    { label: t.actionReopenTab, value: "reopentab", action: { type: "key_combo", keys: ["Ctrl", "Shift", "T"] } },
     { label: t.actionPlayPause, value: "playpause", action: { type: "key_combo", keys: ["PlayPause"] } },
     { label: t.actionNextTrack, value: "next", action: { type: "key_combo", keys: ["Next"] } },
     { label: t.actionPrevTrack, value: "prev", action: { type: "key_combo", keys: ["Prev"] } },
