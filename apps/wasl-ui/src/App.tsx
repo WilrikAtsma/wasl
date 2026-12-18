@@ -26,7 +26,7 @@ import type {
 } from "./types";
 import { DeviceIllustration } from "./components/DeviceIllustration";
 import { ActionMenu, sameAction, type ActionOption } from "./components/ActionMenu";
-import { BatteryStatus, batteryText, isBatteryCritical, isBatteryOnly, isInputDevice, isOtherBrand } from "./components/Battery";
+import { BatteryStatus, batteryText, isBatteryCritical, isBatteryOnly, isInputDevice, isOtherBrand, shownName } from "./components/Battery";
 import { GenericButtons } from "./components/GenericButtons";
 import { DeviceIcon } from "./components/DeviceIcon";
 import { BatteryHistory } from "./components/BatteryHistory";
@@ -111,6 +111,14 @@ export default function App() {
   const [lightById, setLightById] = useState<Record<string, Measured>>({});
   const [activeCid, setActiveCid] = useState<number | null>(null);
   const [scrollTarget, setScrollTarget] = useState<string | null>(null);
+  const [ideasSeen, setIdeasSeen] = useState<string[]>(() => {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem("wasl.ideasSeen") ?? "[]");
+      return Array.isArray(saved) ? saved.filter((key) => typeof key === "string") : [];
+    } catch {
+      return [];
+    }
+  });
 
   const t = TRANSLATIONS[lang];
 
@@ -124,6 +132,10 @@ export default function App() {
     document.documentElement.lang = lang;
     localStorage.setItem("wasl.lang", lang);
   }, [lang]);
+
+  useEffect(() => {
+    localStorage.setItem("wasl.ideasSeen", JSON.stringify(ideasSeen));
+  }, [ideasSeen]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -413,7 +425,7 @@ export default function App() {
                             <DeviceIcon device={dev} className="w-4 h-4" />
                           </div>
                           <div className="min-w-0">
-                            <div className="text-[13px] font-medium truncate">{dev.name}</div>
+                            <div className="text-[13px] font-medium truncate">{shownName(dev, t)}</div>
                             <div
                               className={`text-[11px] truncate ${
                                 active ? "text-white/80" : "text-[#86868B]"
@@ -662,7 +674,7 @@ export default function App() {
                         <div className="flex-1 min-w-0 space-y-3 text-center sm:text-start">
                           <div>
                             <h1 className="text-[22px] font-semibold tracking-tight">
-                              {selectedDevice.name}
+                              {shownName(selectedDevice, t)}
                             </h1>
                             <div className="mt-1 flex flex-wrap items-center justify-center sm:justify-start gap-2 text-[12.5px] text-[#6E6E73] dark:text-[#98989D]">
                               <span className="inline-flex items-center gap-1">
@@ -710,8 +722,17 @@ export default function App() {
                         <TryThis
                           settings={settings}
                           cids={new Set(controls.filter(isRemappable).map((c) => c.cid))}
+                          hidden={
+                            new Set([
+                              ...ideasSeen,
+                              ...[...remappedCids].map(String),
+                              ...(profile?.app_rules.some((r) => r.settings.dpi != null) ? ["app-speed"] : []),
+                              ...(profile?.app_rules.some((r) => r.settings.fn_inverted != null) ? ["app-keys"] : []),
+                            ])
+                          }
                           t={t}
-                          onOpen={(elementId) => {
+                          onOpen={(elementId, ideaKey) => {
+                            setIdeasSeen((seen) => (seen.includes(ideaKey) ? seen : [...seen, ideaKey]));
                             setScrollTarget(elementId);
                             setTab("buttons");
                           }}

@@ -32,6 +32,19 @@ pub struct InputDevice {
     pub remapped: bool,
 }
 
+impl InputDevice {
+    /// Inside the computer: no Bluetooth address and not on USB.
+    pub fn is_built_in(&self) -> bool {
+        self.uniq.is_empty() && !self.id.contains("usb-")
+    }
+
+    /// Worth showing: built-in mice are the touchpad's spare mouse mode and the PS/2 port,
+    /// with odd names ("PS/2 Generic Mouse") and nothing to set.
+    pub fn is_shown(&self) -> bool {
+        !(self.is_built_in() && self.kind == "Mouse")
+    }
+}
+
 /// Remaps of one keyboard or mouse, by Linux key code.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputProfile {
@@ -159,5 +172,21 @@ mod tests {
         let mut p = InputProfile::default();
         p.remaps.insert(58, RemapAction::KeyCombo { keys: vec!["Ctrl".into(), "Nonsense".into()] });
         assert_eq!(p.helper_json(), "{}");
+    }
+
+    #[test]
+    fn built_in_mice_are_hidden_and_the_laptop_keyboard_is_not() {
+        let device = |id: &str, kind: &str, uniq: &str| InputDevice {
+            id: id.into(),
+            name: String::new(),
+            kind: kind.into(),
+            uniq: uniq.into(),
+            remapped: false,
+        };
+        assert!(device("input:isa0060/serio0/input0:AT Translated Set 2 keyboard", "Keyboard", "").is_shown());
+        assert!(!device("input:isa0060/serio1/input0:PS/2 Generic Mouse", "Mouse", "").is_shown());
+        assert!(!device("input:i2c-VEN_27C6:00:VEN_27C6:00 27C6:0F60 Mouse", "Mouse", "").is_shown());
+        assert!(device("input:usb-0000:00:14.0-2/input0:Some Mouse", "Mouse", "").is_shown());
+        assert!(device("input:aa:bb:cc:00:11:22:Some Mouse", "Mouse", "aa:bb:cc:00:11:22").is_shown());
     }
 }

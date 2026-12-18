@@ -335,7 +335,7 @@ impl Monitor {
                 (!d.uniq.is_empty() && h.endpoint.uniq.eq_ignore_ascii_case(&d.uniq)) || d.name.contains(&h.meta.name)
             })
         };
-        let inputs: Vec<InputDevice> = found.into_iter().filter(|d| !hidpp(d)).collect();
+        let inputs: Vec<InputDevice> = found.into_iter().filter(|d| d.is_shown() && !hidpp(d)).collect();
         for device in inputs.iter().filter(|d| !d.remapped) {
             let profile = generic::load(&device.name);
             if profile.has_remaps() {

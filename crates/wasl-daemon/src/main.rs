@@ -115,10 +115,10 @@ impl DeviceSnapshot {
         let b = battery.map(|b| &b.battery);
         let bus = if !d.uniq.is_empty() {
             "Bluetooth"
-        } else if d.id.contains("usb-") {
-            "USB"
-        } else {
+        } else if d.is_built_in() {
             "Built-in"
+        } else {
+            "USB"
         };
         Self {
             id: d.id.clone(),

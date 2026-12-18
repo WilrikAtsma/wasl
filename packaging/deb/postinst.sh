@@ -21,6 +21,8 @@ if [ "$1" = "configure" ]; then
     systemctl --global enable wasld.service || true
     # The window of LogiLinux, the old name, keeps running after its package is gone
     pkill -x logilinux-ui 2>/dev/null || true
+    # An open window of the old version does not know what the new service sends: close it
+    pkill -x wasl 2>/dev/null || true
     # And now for who is logged in, so nobody has to log in again. After an update: the new version
     for user in $(desktop_users); do
         systemctl --user --machine="$user@" daemon-reload || true

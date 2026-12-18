@@ -297,37 +297,44 @@ function PairedComputers({
   );
 }
 
-/** Ideas that answer "what can I do with this?", each leading to the place where you set it. */
+/**
+ * Ideas that answer "what can I do with this?", each leading to the place where you set it.
+ * An idea goes away once opened or once it is set up: `hidden` holds their keys.
+ */
 export function TryThis({
   settings,
   cids,
+  hidden,
   t,
   onOpen,
 }: {
   settings: DeviceSettingsSnapshot;
   cids: Set<number>;
+  hidden: Set<string>;
   t: Texts;
-  onOpen: (elementId: string) => void;
+  onOpen: (elementId: string, ideaKey: string) => void;
 }) {
   const ideas = [
-    cids.has(429) && { cid: 429, text: t.ideaAi },
-    cids.has(195) && { cid: 195, text: t.ideaGesture },
-    cids.has(83) && { cid: 83, text: t.ideaButton },
-    cids.has(419) && { cid: 419, text: t.ideaActionKey },
-    settings.dpi && { cid: null, text: t.ideaAppSpeed },
-    settings.fn_inverted !== null && { cid: null, text: t.ideaAppKeys },
-  ].filter((idea) => !!idea);
+    cids.has(429) && { key: "429", cid: 429, text: t.ideaAi },
+    cids.has(195) && { key: "195", cid: 195, text: t.ideaGesture },
+    cids.has(83) && { key: "83", cid: 83, text: t.ideaButton },
+    cids.has(419) && { key: "419", cid: 419, text: t.ideaActionKey },
+    settings.dpi && { key: "app-speed", cid: null, text: t.ideaAppSpeed },
+    settings.fn_inverted !== null && { key: "app-keys", cid: null, text: t.ideaAppKeys },
+  ]
+    .filter((idea) => !!idea)
+    .filter((idea) => !hidden.has(idea.key));
   if (ideas.length === 0) return null;
 
   return (
     <section className="space-y-2">
       <h2 className="px-1 text-[12px] font-semibold uppercase tracking-wide text-[#86868B]">{t.tryThis}</h2>
       <div className="grid grid-cols-3 gap-3">
-        {ideas.slice(0, 3).map(({ cid, text }) => (
+        {ideas.slice(0, 3).map(({ key, cid, text }) => (
           <button
-            key={text}
+            key={key}
             type="button"
-            onClick={() => onOpen(cid === null ? "per-app" : `control-${cid}`)}
+            onClick={() => onOpen(cid === null ? "per-app" : `control-${cid}`, key)}
             className="p-3.5 rounded-2xl flex flex-col items-start gap-2 text-start bg-white dark:bg-[#242426] border border-black/[0.06] dark:border-white/[0.08] hover:border-[#007AFF]/60 transition cursor-pointer"
           >
             {cid === null ? <AppWindow className="w-9 h-9 p-1.5 text-[#007AFF] dark:text-[#4DA3FF]" /> : <KeyCap cid={cid} fKey={0} active={false} />}

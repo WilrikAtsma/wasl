@@ -22,6 +22,10 @@ export const isInputDevice = (d: DeviceView) => d.id.startsWith("input:");
 /** Not a Logitech HID++ device: no settings, controls or backup to read from it. */
 export const isOtherBrand = (d: DeviceView) => isBatteryOnly(d) || isInputDevice(d);
 
+/** The name to show: a laptop keyboard calls itself "AT Translated Set 2 keyboard". */
+export const shownName = (d: DeviceView, t: Texts) =>
+  isInputDevice(d) && d.bus === "Built-in" && d.kind === "Keyboard" ? t.builtinKeyboard : d.name;
+
 const isCharging = (d: DeviceView) => /^(slow )?charging$/i.test(d.charging_status);
 
 /** 0-100, or null: many devices do not know their level while they charge. */
