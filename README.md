@@ -4,14 +4,32 @@
 
 Formerly **LogiLinux**. Installing Wasl replaces it and takes over your settings and battery history.
 
-## Quick start
+## Install
+
+For Ubuntu 22.04 or newer, Debian 12 or newer, and Linux Mint, Pop!_OS and others based on them (64-bit PCs):
+
+```bash
+wget https://github.com/adnanjaw/wasl/releases/latest/download/wasl_amd64.deb
+sudo apt install ./wasl_amd64.deb
+```
+
+Then open **Wasl** from your apps menu. No need to log out: the background service starts right away. Closing the window keeps Wasl in the tray.
+
+- **Update:** run the same two lines again. Your settings stay.
+- **Remove:** `sudo apt remove wasl`. Your settings stay in `~/.config/wasl`.
+- **Using Solaar or logiops?** Close them first: they change the same settings.
+- **A notice about `_apt` while installing** is harmless.
+
+All versions are on the [Releases](https://github.com/adnanjaw/wasl/releases) page.
+
+## Build from source
 
 ```bash
 make udev      # once: access without root (asks for your password)
 make install   # Wasl in your apps menu, and the background daemon
 ```
 
-Then open **Wasl** from your apps. Run `make install` again to update, or `make uninstall` to remove it (your settings stay). Closing the window keeps it in the tray.
+Run `make install` again to update, or `make uninstall` to remove it (your settings stay). `make deb` builds the .deb in a Ubuntu 22.04 container (needs Docker).
 
 `make start` runs the app from this folder without installing it, for development.
 

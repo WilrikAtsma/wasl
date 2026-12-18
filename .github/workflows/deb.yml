@@ -37,4 +37,6 @@ jobs:
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "Tag $GITHUB_REF_NAME does not match version $version in tauri.conf.json"; exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" target/deb/*.deb --title "Wasl $version" --generate-notes
+          # A name without the version, so .../releases/latest/download/wasl_amd64.deb always works
+          cp target/deb/*.deb wasl_amd64.deb
+          gh release create "$GITHUB_REF_NAME" wasl_amd64.deb --title "Wasl $version" --generate-notes
