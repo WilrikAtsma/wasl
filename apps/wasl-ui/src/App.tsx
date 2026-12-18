@@ -335,6 +335,8 @@ export default function App() {
     { label: t.actionUndo, value: "undo", action: { type: "key_combo", keys: ["Ctrl", "Z"] } },
     { label: t.actionBack, value: "back", action: { type: "key_combo", keys: ["Back"] } },
     { label: t.actionForward, value: "forward", action: { type: "key_combo", keys: ["Forward"] } },
+    { label: t.actionCloseTab, value: "closetab", action: { type: "key_combo", keys: ["Ctrl", "W"] } },
+    { label: t.actionReopenTab, value: "reopentab", action: { type: "key_combo", keys: ["Ctrl", "Shift", "T"] } },
     { label: t.actionPlayPause, value: "playpause", action: { type: "key_combo", keys: ["PlayPause"] } },
     { label: t.actionNextTrack, value: "next", action: { type: "key_combo", keys: ["Next"] } },
     { label: t.actionPrevTrack, value: "prev", action: { type: "key_combo", keys: ["Prev"] } },
@@ -846,6 +848,11 @@ export default function App() {
                                     </div>
                                     {isAiKey(ctrl) && currentVal !== "custom" && (
                                       <div className="text-[12px] text-[#86868B]">{t.aiKeyHint}</div>
+                                    )}
+                                    {currentVal === "default" && t.defaultActions[ctrl.cid] && (
+                                      <div className="text-[12px] text-[#86868B]">
+                                        {t.defaultPrefix} {t.defaultActions[ctrl.cid]}
+                                      </div>
                                     )}
                                     {currentVal === "custom" && savedAction?.type === "command" && (
                                       <div className="text-[11px] text-[#86868B] truncate" dir="ltr">
