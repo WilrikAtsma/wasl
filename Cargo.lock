@@ -783,7 +783,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasl-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "serde",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "wasl-daemon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "serde",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "wasl-hidpp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "serde",

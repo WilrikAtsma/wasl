@@ -770,6 +770,7 @@ export default function App() {
                               key={selectedDevice.id}
                               light={lightById[selectedDevice.id] ?? null}
                               batteryLow={isBatteryCritical(selectedDevice)}
+                              lang={lang}
                               t={t}
                               reload={() => void load("auto")}
                             />

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { RefreshCw, Zap, ZapOff } from "lucide-react";
-import type { TRANSLATIONS } from "../i18n";
+import type { Lang, TRANSLATIONS } from "../i18n";
 
 export interface Measured {
   lux: number;
@@ -18,6 +18,17 @@ const SILENT_MINUTES = 30;
 // The keyboard measures at most once a minute
 const CHECK_TIMEOUT_MS = 75_000;
 
+/** An old reading, with when it was taken, so it does not look like the light now. */
+function lastMeasured(light: Measured, now: number, lang: Lang, t: (typeof TRANSLATIONS)["en" | "ar"]) {
+  const at = new Date(light.at);
+  const time = at.toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const daysAgo = Math.round((day(new Date(now)) - day(at)) / 86_400_000);
+  const template = daysAgo === 0 ? t.lightLastToday : daysAgo === 1 ? t.lightLastYesterday : t.lightLastDay;
+  const date = at.toLocaleDateString(lang, { day: "numeric", month: "short" });
+  return template.replace("{time}", time).replace("{date}", date).replace("{lux}", String(light.lux));
+}
+
 /**
  * Whether a solar keyboard charges. It says "discharging" even in full sun and does not measure on
  * request, so this follows from the light it last measured.
@@ -25,11 +36,13 @@ const CHECK_TIMEOUT_MS = 75_000;
 export function LightCheck({
   light,
   batteryLow,
+  lang,
   t,
   reload,
 }: {
   light: Measured | null;
   batteryLow: boolean;
+  lang: Lang;
   t: (typeof TRANSLATIONS)["en" | "ar"];
   reload: () => void;
 }) {
@@ -76,9 +89,11 @@ export function LightCheck({
     ? t.lightChecking
     : timedOut
       ? t.lightNoAnswer
-      : light
-        ? `≈ ${light.lux} lux • ${age}`
-        : t.lightHow;
+      : !light
+        ? t.lightHow
+        : recent
+          ? `≈ ${light.lux} lux • ${age}`
+          : lastMeasured(light, now, lang, t);
 
   return (
     <div className="flex items-center gap-2.5 text-start">
