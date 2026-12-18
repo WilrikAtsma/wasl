@@ -846,6 +846,11 @@ export default function App() {
                                     {isAiKey(ctrl) && currentVal !== "custom" && (
                                       <div className="text-[12px] text-[#86868B]">{t.aiKeyHint}</div>
                                     )}
+                                    {currentVal === "default" && t.defaultActions[ctrl.cid] && (
+                                      <div className="text-[12px] text-[#86868B]">
+                                        {t.defaultPrefix} {t.defaultActions[ctrl.cid]}
+                                      </div>
+                                    )}
                                     {currentVal === "custom" && savedAction?.type === "command" && (
                                       <div className="text-[11px] text-[#86868B] truncate" dir="ltr">
                                         {savedAction.cmd}
